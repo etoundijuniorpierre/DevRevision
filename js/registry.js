@@ -70,11 +70,27 @@
     /* Explications des corrigés, rangées à part : clé = id d'exercice (« module:slug ») ou id de problème partagé (« c-age »). */
     explications: {},
     explain(map) { Object.keys(map).forEach((k) => { this.explications[k] = bt(map[k]); }); },
+    /* Retouches de QCM : « identifiant ¦ fausse réponse crédible ¦ bonne réponse abrégée ». Voir data/plus/retouches.js. */
+    retoucher(texte) {
+      texte.trim().split(/\r?\n/).forEach((ligne) => {
+        const [id, leurre, court] = ligne.split('¦').map((x) => bt(x.trim()));
+        const e = this.ex[id];
+        if (!e || e.kind !== 'qcm' || Array.isArray(e.ans)) { console.warn('retouche sans effet : ' + id); return; }
+        if (leurre) {
+          let k = -1;
+          e.opts.forEach((o, i) => { if (i !== e.ans && (k < 0 || o.length < e.opts[k].length)) k = i; });
+          e.opts[k] = leurre;
+        }
+        if (court) { e.complet = e.opts[e.ans]; e.opts[e.ans] = court; }
+      });
+    },
     applyExplain() {
+      const completer = (e) => { if (e.complet) { e.explain = '**Réponse complète :** ' + e.complet + (e.explain ? '\n\n' + e.explain : ''); delete e.complet; } };
       this.modules.forEach((m) => m.exercises.forEach((e) => {
-        if (e.explain && String(e.explain).trim()) return;
+        if (e.explain && String(e.explain).trim()) { completer(e); return; }
         const v = this.explications[e.id] || (e.core && this.explications[e.core]);
         if (v) e.explain = v;
+        completer(e);
       }));
     },
 
