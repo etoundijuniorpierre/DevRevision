@@ -322,7 +322,7 @@ def docker_running():
 
 
 TOOLS = {}
-ENV = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
+ENV = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1", NO_COLOR="1", PYTHON_COLORS="0",
            JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8", DOTNET_CLI_TELEMETRY_OPTOUT="1",
            DOTNET_NOLOGO="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
 

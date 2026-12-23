@@ -426,7 +426,7 @@
       if (/^\|/.test(l)) {
         const rows = [];
         while (i < lines.length && /^\|/.test(lines[i])) rows.push(lines[i++]);
-        const cells = (r) => r.replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
+        const cells = (r) => r.replace(/`[^`]*`/g, (c) => c.replace(/\\?\|/g, '\u0001')).replace(/\\\|/g, '\u0001').replace(/^\||\|$/g, '').split('|').map((c) => c.trim().replace(/\u0001/g, '|'));
         let t = '<div class="tbl"><table>';
         rows.forEach((r, k) => {
           if (/^\|[\s:|-]+\|$/.test(r)) return;
@@ -1489,7 +1489,7 @@
       const con = $('#console');
       if (lang === 'html') { con.innerHTML = '<iframe class="web-prev in-console" sandbox="allow-scripts" title="Aperçu"></iframe>'; con.firstChild.srcdoc = ed.get(); return; }
       con.innerHTML = '<div class="verdict info"><span class="spin"></span>Exécution…</div>';
-      const r = await Runner.run(lang, ed.get(), { stdin: $('#sb-in').value.replace(/\\n/g, '\n') + '\n', timeout: 20 });
+      const r = await Runner.run(lang, ed.get(), { stdin: $('#sb-in').value.replace(/\\n/g, '\n') + '\n', timeout: /\b(sklearn|pandas|torch|tensorflow|matplotlib)\b/.test(ed.get()) ? 30 : 20 });
       let h = '';
       if (r.stdout) h += `<pre class="out">${esc(r.stdout)}</pre>`;
       if (r.stderr) h += `<pre class="err">${esc(r.stderr)}</pre>`;
