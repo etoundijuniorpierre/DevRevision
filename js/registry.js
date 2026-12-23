@@ -143,6 +143,16 @@
         });
     },
 
+    /** Corrigés d'un langage pour les problèmes partagés (data/corriges/) : « @identifiant », puis le corps de la fonction. */
+    corriges(cle, texte) {
+      const par = {};
+      this.coreProblems.forEach((p) => { par[p.id] = p; });
+      texte.split(/^@(?=[\w-]+\r?$)/m).slice(1).forEach((bloc) => {
+        const i = bloc.indexOf('\n'), p = par[bloc.slice(0, i).trim()];
+        if (p && p[cle] == null) p[cle] = bloc.slice(i + 1).replace(/\s+$/, '');
+      });
+    },
+
     /* Bibliothèque de référence : { id, titre, icone, intro, groupes: [{ titre, items: [{ t, quand, code, lang, note }] }] } */
     biblio: [],
     addBiblio(sheet) {

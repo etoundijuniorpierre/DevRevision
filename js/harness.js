@@ -240,7 +240,7 @@
       case 'javascript': return `function ${name}(${sig.params.map((p) => p[0]).join(', ')})`;
       case 'dart': return `${T.dart[sig.ret]} ${name}(${sig.params.map(([n, t]) => `${T.dart[t]} ${n}`).join(', ')})`;
       case 'kotlin': return `fun ${name}(${sig.params.map(([n, t]) => `${n}: ${T.kotlin[t]}`).join(', ')}): ${T.kotlin[sig.ret]}`;
-      case 'csharp': return `public static ${T.csharp[sig.ret]} ${name}(${sig.params.map(([n, t]) => `${T.csharp[t]} ${n}`).join(', ')})`;
+      case 'csharp': return `public static ${T.csharp[sig.ret]} ${name}(${sig.params.map(([n, t]) => `${T.csharp[t]} ${n === 'base' ? '@base' : n}`).join(', ')})`;
       case 'go': return `func ${name}(${sig.params.map(([n, t]) => `${n} ${T.go[t]}`).join(', ')}) ${T.go[sig.ret]}`;
       case 'rust': return `fn ${name}(${sig.params.map(([n, t]) => `${snake(n)}: ${T.rustP[t]}`).join(', ')}) -> ${T.rustR[sig.ret]}`;
       case 'cpp': return `${T.cpp[sig.ret]} ${name}(${sig.params.map(([n, t]) => `${T.cpp[t]} ${snake(n)}`).join(', ')})`;

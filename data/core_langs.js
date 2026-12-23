@@ -1,6 +1,7 @@
 /* Modules de logique pour Kotlin, C#, Go, Rust, C, C++ et TypeScript, construits sur les problèmes partagés (core.js, core2.js).
- * Les corrigés natifs de ces langages sont ajoutés ici, problème par problème. Quand un corrigé manque encore,
- * l'exercice reste proposé (option « tous ») et la page de solution montre la même logique dans un autre langage.
+ * Chaque exercice a un corrigé écrit et exécuté dans son propre langage : une partie est ici, le reste dans data/corriges/.
+ * Si un nouveau problème n'a pas encore de corrigé, l'exercice reste proposé (option « tous ») et la page de solution
+ * montre la même logique dans un autre langage.
  * C : chaînes renvoyées en char* ; tableaux reçus avec leur taille (nom_size) et renvoyés avec *return_size.
  */
 (function () {
@@ -1298,7 +1299,7 @@ return r;` });
     kt: R`return n xor (n shr 1)`, cs: R`return n ^ (n >> 1);`, go: R`return n ^ (n >> 1)`, rs: R`n ^ (n >> 1)`, c: R`return n ^ (n >> 1);`, cpp: R`return n ^ (n >> 1);` });
 
   // ---------------- Les modules ----------------
-  const NOTE = 'Les exercices sont les mêmes problèmes de logique que dans les autres langages : comparer les solutions est le meilleur moyen de comprendre ce qui est propre au langage et ce qui relève de la logique. Quand un corrigé n\'est pas encore rédigé dans ce langage, la solution affiche la même logique dans un autre langage, à traduire.';
+  const NOTE = 'Les exercices sont les mêmes problèmes de logique que dans les autres langages : comparer les solutions est le meilleur moyen de comprendre ce qui est propre au langage et ce qui relève de la logique.';
   RD.coreModule({
     id: 'kotlin-logic', track: 'mobile', lang: 'kotlin', tous: true, title: 'Kotlin — Logique & algorithmes',
     intro: 'Kotlin est le langage officiel d\'Android, concis et sûr face à `null`, et il tourne aussi côté serveur (Ktor, Spring). Nécessite le compilateur Kotlin (page **Outils**). ' + NOTE });

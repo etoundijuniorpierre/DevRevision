@@ -284,7 +284,7 @@ class Chat extends Animal {
 }
 `,
         checks: [{ p: 'const charger = (id) => new Promise((r) => setTimeout(() => r(id * 10), 30 - id * 10));', e: 'chargerTout([1, 2], charger)', x: [10, 20] },
-          { p: 'const t0 = Date.now();\nawait chargerTout([1, 2, 3, 4], () => sleep(60));', e: 'Date.now() - t0 < 200', x: true, label: 'en parallèle (≈ 60 ms, pas 240 ms)' }, { e: 'chargerTout([], (x) => x)', x: [] }] },
+          { p: 'const t0 = Date.now();\nawait chargerTout([1, 2, 3, 4], () => sleep(200));', e: 'Date.now() - t0 < 600', x: true, label: 'en parallèle (≈ 200 ms, pas 800 ms)' }, { e: 'chargerTout([], (x) => x)', x: [] }] },
 
       { title: 'async/await et erreurs', lvl: 1, kind: 'checks',
         desc: '`avecRepli(promesse, defaut)` attend la promesse et renvoie sa valeur ; si elle échoue, renvoie `defaut`. Utilisez `try/catch` avec `await`.',

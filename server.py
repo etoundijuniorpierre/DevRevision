@@ -56,6 +56,9 @@ KOTLIN_URL = "https://github.com/JetBrains/kotlin/releases/download/v2.1.10/kotl
 # =====================================================================
 #  Détection des outils
 # =====================================================================
+TROP_LENT = "installé (version non lue : machine très chargée)"
+
+
 def _version(cmd, env=None):
     try:
         p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -63,6 +66,8 @@ def _version(cmd, env=None):
         out = p.stdout.decode("utf-8", "replace").strip().splitlines()
         out = [l for l in out if not l.startswith("Picked up")]
         return out[0] if out else "?"
+    except subprocess.TimeoutExpired:
+        return TROP_LENT        # le programme existe, la machine est chargée : ce n'est pas un outil absent
     except Exception:
         return None
 
@@ -109,7 +114,15 @@ def _globs(*patterns):
 
 
 def _java_major(javac):
-    v = _version([javac, "-version"]) or ""
+    """Version lue dans le fichier « release » du JDK (immédiat), sinon demandée à javac."""
+    v = ""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(javac)), "release"), encoding="utf-8", errors="replace") as fh:
+            m = re.search(r'^JAVA_VERSION="([^"]+)"', fh.read(), re.M)
+            v = "javac " + m.group(1) if m else ""
+    except OSError:
+        pass
+    v = v or _version([javac, "-version"]) or ""
     m = re.search(r"(\d+)(?:\.(\d+))?", v)
     if not m:
         return 0, v
@@ -153,6 +166,11 @@ def find_dotnet():
             p = subprocess.run([d, "--list-sdks"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                timeout=25, creationflags=NO_WINDOW)
             sdks = [l for l in p.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+        except subprocess.TimeoutExpired:       # machine très chargée : on lit les dossiers à la place
+            base = os.path.join(os.path.dirname(d), "sdk")
+            sdks = ["%s [%s]" % (v, base) for v in sorted(os.listdir(base) if os.path.isdir(base) else [],
+                                                          key=lambda v: [int(x) for x in re.findall(r"\d+", v)])
+                    if os.path.isfile(os.path.join(base, v, "dotnet.dll"))]
         except Exception:
             sdks = []
         if not sdks:
@@ -303,7 +321,7 @@ def py_modules(*names):
         code = "import importlib.util as u;print(','.join(m for m in %r if u.find_spec(m)))" % (names,)
         try:
             p = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               timeout=20, creationflags=NO_WINDOW)
+                               timeout=60, creationflags=NO_WINDOW)
             _PYMODS[names] = [x for x in p.stdout.decode().strip().split(",") if x]
         except Exception:
             return []
@@ -464,6 +482,11 @@ def _install_loop():
             INSTALL_QUEUE.pop(0)
 
 
+def _to_install(key):
+    """Vrai si l'outil manque, ou si c'est un Java trop ancien. Un outil déjà en place n'est jamais réinstallé ni remplacé."""
+    return not _tool_ok(key) or (key == "java" and TOOLS.get("java", {}).get("major", 99) < 17)
+
+
 def start_install(*keys):
     """Ajoute des outils (et leurs dépendances) à la file. Renvoie ceux qui sont réellement ajoutés."""
     todo = []
@@ -472,8 +495,10 @@ def start_install(*keys):
             return {"error": "outil inconnu : %s" % key}
         dep = CATALOG[key].get("needs")
         for k in ([dep] if dep else []) + [key]:
-            if k not in todo and (k == key or not _tool_ok(k)):
+            if k not in todo and (_to_install(k) if k == key else not _tool_ok(k)):
                 todo.append(k)
+    if not todo:
+        return {"state": "ok", "added": []}        # tout est déjà là
     need = sum(_size_mo(k) for k in todo) * 3      # téléchargement + extraction + marge
     free = shutil.disk_usage(ROOT).free // (1024 * 1024)
     if todo and free < need + 500:
@@ -603,21 +628,159 @@ def start_docker():
 # =====================================================================
 #  Exécution du code
 # =====================================================================
+MEMOIRE_MAX = 3 * 1024 ** 3   # mémoire maximale d'un essai (Windows)
+
+
+def _job(p):
+    """Windows : place le programme dans un « job ». Le fermer arrête aussi tous ses programmes enfants."""
+    if not WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+
+        class Base(ctypes.Structure):
+            _fields_ = [("a", ctypes.c_int64), ("b", ctypes.c_int64), ("LimitFlags", w.DWORD), ("c", ctypes.c_size_t),
+                        ("d", ctypes.c_size_t), ("e", w.DWORD), ("f", ctypes.c_size_t), ("g", w.DWORD), ("h", w.DWORD)]
+
+        class Ext(ctypes.Structure):
+            _fields_ = [("base", Base), ("io", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t), ("i", ctypes.c_size_t), ("j", ctypes.c_size_t)]
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateJobObjectW.restype = w.HANDLE
+        k.CreateJobObjectW.argtypes = [ctypes.c_void_p, w.LPCWSTR]
+        k.SetInformationJobObject.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+        k.AssignProcessToJobObject.argtypes = [w.HANDLE, w.HANDLE]
+        k.CloseHandle.argtypes = [w.HANDLE]
+        h = k.CreateJobObjectW(None, None)
+        if not h:
+            return None
+        info = Ext()
+        info.base.LimitFlags = 0x2000 | 0x200      # tout arrêter à la fermeture, mémoire totale limitée
+        info.JobMemoryLimit = MEMOIRE_MAX
+        if k.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)) \
+                and k.AssignProcessToJobObject(h, int(p._handle)):
+            return lambda: k.CloseHandle(h)
+        k.CloseHandle(h)
+    except (OSError, AttributeError, ImportError):
+        pass
+    return None
+
+
+FLOOD = 20 * 1024 * 1024      # au-delà, le programme affiche sans fin : on l'arrête
+
+
+def _kill_tree(p, fermer=None):
+    """Arrête le programme et tous ceux qu'il a lancés."""
+    try:
+        if fermer:
+            fermer()
+        elif WIN:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW)
+        else:
+            os.killpg(p.pid, 9)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        p.kill()
+    except OSError:
+        pass
+
+
 def _run(cmd, cwd, timeout, stdin_text="", env=None):
     start = time.time()
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env or ENV, creationflags=NO_WINDOW, start_new_session=not WIN)
+    fermer, verrou = _job(p), threading.Lock()
+
+    def arreter():
+        """Une seule fois : ferme le job, ce qui arrête aussi les programmes enfants."""
+        nonlocal fermer
+        with verrou:
+            f, fermer = fermer, None
+        return f
+
+    bufs, seen, flood = [bytearray(), bytearray()], [0, 0], threading.Event()
+
+    def lire(k, flux):
+        # On garde le début de la sortie et on jette la suite : la mémoire reste bornée.
+        try:
+            while True:
+                bloc = flux.read1(65536)
+                if not bloc:
+                    return
+                seen[k] += len(bloc)
+                if len(bufs[k]) < 2 * MAX_OUTPUT:
+                    bufs[k] += bloc
+                if seen[k] > FLOOD and not flood.is_set():
+                    flood.set()
+                    _kill_tree(p, arreter())
+        except (OSError, ValueError):
+            pass
+
+    def ecrire():
+        try:
+            p.stdin.write(stdin_text.encode("utf-8"))
+            p.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    fils = [threading.Thread(target=lire, args=(0, p.stdout), daemon=True),
+            threading.Thread(target=lire, args=(1, p.stderr), daemon=True),
+            threading.Thread(target=ecrire, daemon=True)]
+    for f in fils:
+        f.start()
     try:
-        p = subprocess.run(cmd, cwd=cwd, input=stdin_text.encode("utf-8"),
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=timeout, env=env or ENV, creationflags=NO_WINDOW)
-        out = p.stdout.decode("utf-8", "replace")
-        err = p.stderr.decode("utf-8", "replace")
-        err = "\n".join(l for l in err.splitlines() if not l.startswith("Picked up JAVA_TOOL_OPTIONS"))
-        return {"stdout": out[:MAX_OUTPUT], "stderr": err[:MAX_OUTPUT], "exit": p.returncode,
-                "timeout": False, "ms": int((time.time() - start) * 1000)}
-    except subprocess.TimeoutExpired as e:
-        out = (e.stdout or b"").decode("utf-8", "replace")
-        return {"stdout": out[:MAX_OUTPUT], "stderr": "Temps limite dépassé (%ss) : boucle infinie ?" % timeout,
-                "exit": -1, "timeout": True, "ms": int((time.time() - start) * 1000)}
+        p.wait(timeout=timeout)
+        depasse = False
+    except subprocess.TimeoutExpired:
+        depasse = True
+        _kill_tree(p, arreter())
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    reste = arreter()
+    if reste:
+        reste()          # programme terminé : ses éventuels enfants s'arrêtent avec lui
+    for f in fils[:2]:
+        f.join(3)
+    out = bytes(bufs[0]).decode("utf-8", "replace").replace("\r\n", "\n")
+    err = bytes(bufs[1]).decode("utf-8", "replace").replace("\r\n", "\n")
+    ms = int((time.time() - start) * 1000)
+    if flood.is_set() or depasse:
+        msg = ("Le programme affiche sans s'arrêter : boucle infinie ?" if flood.is_set()
+               else "Temps limite dépassé (%ss) : boucle infinie, ou solution trop lente ?" % timeout)
+        return {"stdout": out[:MAX_OUTPUT], "stderr": msg, "exit": -1, "timeout": True, "ms": ms}
+    err = "\n".join(l for l in err.splitlines() if not l.startswith("Picked up JAVA_TOOL_OPTIONS"))
+    return {"stdout": out[:MAX_OUTPUT], "stderr": err[:MAX_OUTPUT], "exit": p.returncode, "timeout": False, "ms": ms}
+
+
+def _clean(tmp):
+    """Supprime le dossier d'un essai. Sous Windows, le programme qui vient de finir est parfois encore verrouillé."""
+    shutil.rmtree(tmp, ignore_errors=True)
+    if os.path.exists(tmp):
+        def plus_tard():
+            for d in (0.5, 2, 10):
+                time.sleep(d)
+                shutil.rmtree(tmp, ignore_errors=True)
+                if not os.path.exists(tmp):
+                    return
+        threading.Thread(target=plus_tard, daemon=True).start()
+
+
+def clean_old_runs():
+    """Au démarrage : retire les essais oubliés par un arrêt brutal (plus d'une heure)."""
+    base = tempfile.gettempdir()
+    for n in os.listdir(base):
+        f = os.path.join(base, n)
+        try:
+            if n.startswith("revdev_") and os.path.isdir(f) and time.time() - os.path.getmtime(f) > 3600:
+                shutil.rmtree(f, ignore_errors=True)
+        except OSError:
+            pass
 
 
 def _write(tmp, name, content):
@@ -629,6 +792,9 @@ def _write(tmp, name, content):
 
 def _compile_then_run(tmp, compile_cmd, run_cmd, timeout, stdin_text, env=None, ctimeout=90):
     c = _run(compile_cmd, tmp, ctimeout, env=env)
+    if c["timeout"]:
+        c["stderr"] = ("La compilation n'a pas fini en %d s. Votre programme n'est pas en cause : l'ordinateur est sans doute "
+                       "très chargé. Fermez quelques applications, puis réessayez." % ctimeout)
     if c["exit"] != 0:
         c["stderr"] = (c["stderr"] + ("\n" + c["stdout"] if c["stdout"].strip() else "")).replace(tmp + os.sep, "").replace(tmp, "")
         c["stdout"] = ""
@@ -754,7 +920,7 @@ def run_code(lang, code, stdin_text="", timeout=10, files=None):
             return _run([t["bash"], "main.sh"], tmp, timeout, stdin_text)
         return {"stdout": "", "stderr": "Langage inconnu : " + lang, "exit": -1, "timeout": False}
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        _clean(tmp)
 
 
 # =====================================================================
@@ -1001,6 +1167,11 @@ class Server(http.server.ThreadingHTTPServer):
     request_queue_size = 256
     daemon_threads = True
 
+    def handle_error(self, request, client_address):
+        # Onglet fermé ou page rechargée pendant une réponse : rien d'anormal, inutile de remplir la console.
+        if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            super().handle_error(request, client_address)
+
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"      # connexions persistantes : chargement plus rapide
@@ -1203,6 +1374,7 @@ def main():
     print("  [ok] progression enregistrée dans SQLite %s : %s" % (sqlite3.sqlite_version, DB_PATH))
     server = Server((HOST, PORT), Handler)
     threading.Thread(target=detect_at_start, daemon=True).start()
+    threading.Thread(target=clean_old_runs, daemon=True).start()
     url = "http://%s:%d/" % (HOST, PORT)
     print("\nPlateforme disponible sur %s  (Ctrl+C pour arrêter)\n" % url)
     if "--no-browser" not in args:

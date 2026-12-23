@@ -82,7 +82,7 @@
           if (ev.data.id !== id) return;
           if (ev.data.type === 'ready') {
             clearTimeout(loadTimer);
-            timer = setTimeout(() => finish({ stdout: '', stderr: `Temps limite dépassé (${limit / 1000}s) : boucle infinie ?`, exit: -1, timeout: true }, true), limit);
+            timer = setTimeout(() => finish({ stdout: '', stderr: `Temps limite dépassé (${limit / 1000}s) : boucle infinie, ou solution trop lente ?`, exit: -1, timeout: true }, true), limit);
           } else if (ev.data.type === 'done') finish(ev.data, false);
         };
         w.addEventListener('message', onMsg);

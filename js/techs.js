@@ -65,8 +65,10 @@
     T('reseau', 'Réseaux', 'Rx', '#0c6a99', 'ops', ['reseaux', 'reseau-pratique', 'cyber-reseau'], { ensuite: ['cyber', 'kubernetes'], fiches: ['reseau', 'linux', 'securite'],
       quoi: 'Adresses, sous-réseaux, DNS, TCP, HTTP, pare-feu : comment les machines se parlent.', pour: 'Diagnostiquer une panne, sécuriser un serveur, concevoir une architecture.' }),
 
-    T('algo', 'Algorithmes & structures', 'Al', '#7a3fb0', 'socle', ['ds', 'ds-code', 'complexite'], { prerequis: ['python'], ensuite: ['machine'], fiches: ['glossaire'], bac: 'python',
-      quoi: 'Piles, arbres, graphes, complexité : choisir la bonne structure et prévoir le coût.', pour: 'Entretiens techniques, code rapide, bonnes décisions.' }),
+    T('algo', 'Structures de données', 'Sd', '#7a3fb0', 'socle', ['ds', 'ds-code', 'ds-avance'], { prerequis: ['python'], ensuite: ['complexite', 'machine'], fiches: ['algo', 'glossaire'], bac: 'python',
+      quoi: 'Tableaux, piles, files, dictionnaires, tas, arbres, graphes : comment ranger des données pour les retrouver vite.', pour: 'Code rapide, bases de données, entretiens techniques.' }),
+    T('complexite', 'Complexité & performance', 'O(n)', '#5d4bb8', 'socle', ['complexite', 'complexite-code'], { prerequis: ['algo'], ensuite: ['machine', 'sql'], fiches: ['algo'], bac: 'python',
+      quoi: 'Prévoir si un programme tiendra avec un million de lignes, et l\'accélérer quand il est trop lent.', pour: 'Passage à l\'échelle, factures cloud, entretiens techniques.' }),
     T('machine', 'Machine & systèmes', 'Ma', '#5b6470', 'socle', ['archi', 'os', 'memoire-c', 'embarque'], { ensuite: ['c', 'rust', 'cyber'], fiches: ['glossaire'], bac: 'python',
       quoi: 'Bits, processeur, mémoire, processus : ce qui se passe sous le capot.', pour: 'Comprendre les performances, l\'embarqué, la sécurité bas niveau.' }),
     T('architecture', 'Architecture & intégration', 'Ar', '#8a6a10', 'socle', ['architecture', 'deploiement', 'technos', 'carte', 'communication', 'bout-en-bout', 'piles', 'avenir'], { prerequis: ['api', 'sql'], ensuite: ['cicd'], fiches: ['web', 'glossaire'],
@@ -86,12 +88,12 @@
     data: ['docker-sql', 'py-lang', 'ia-maths', 'backend-concepts'],
     frontend: ['backend-concepts', 'git', 'cyber-web', 'communication'],
     mobile: ['backend-concepts', 'git', 'communication'],
-    systemes: ['linux', 'complexite', 'ds'],
+    systemes: ['linux', 'complexite-code', 'ds-code'],
     fonda: ['py-logic', 'archi', 'sql'],
     infra: ['linux', 'cyber-reseau', 'cloud'],
     devops: ['reseaux', 'deploiement', 'cyber-reseau', 'communication'],
     cyber: ['linux', 'reseaux', 'os', 'sql'],
-    ia: ['py-lang', 'sql', 'complexite', 'docker-cli'],
+    ia: ['py-lang', 'sql', 'complexite-code', 'docker-cli'],
     liens: ['architecture', 'compose', 'cicd'],
   };
 
