@@ -147,8 +147,16 @@
     biblio: [],
     addBiblio(sheet) {
       sheet.intro = bt(sheet.intro);
-      sheet.groupes.forEach((g) => { g.intro = bt(g.intro); g.items.forEach((it) => { it.note = bt(it.note); it.quand = bt(it.quand); it.danger = bt(it.danger); }); });
+      sheet.groupes.forEach((g) => { g.intro = bt(g.intro); g.items.forEach((it) => { it.t = bt(it.t); it.note = bt(it.note); it.quand = bt(it.quand); it.danger = bt(it.danger); }); });
       this.biblio.push(sheet);
+    },
+    /* Complète une fiche existante : groupes ajoutés à la fin (ou fondus dans un groupe de même titre) et « Vos valeurs ». */
+    completeBiblio(id, { valeurs, groupes }) {
+      const sheet = this.biblio.find((s) => s.id === id);
+      const tmp = { groupes }; const n = this.biblio.length;
+      this.addBiblio(tmp); this.biblio.length = n;
+      if (valeurs) sheet.valeurs = (sheet.valeurs || []).concat(valeurs);
+      groupes.forEach((g) => { const m = sheet.groupes.find((x) => x.titre === g.titre); if (m) m.items.push(...g.items); else sheet.groupes.push(g); });
     },
 
     exercisesOf(trackId) {

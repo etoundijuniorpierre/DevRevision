@@ -62,7 +62,7 @@
       quoi: 'Faire tourner des centaines de conteneurs, les réparer et les mettre à jour sans coupure.', pour: 'Applications en production à grande échelle.' }),
     T('cicd', 'CI/CD & Cloud', 'CI', '#5a5fb0', 'ops', ['cicd', 'cloud'], { prerequis: ['git', 'docker'], ensuite: ['kubernetes'], fiches: ['docker', 'git'],
       quoi: 'Tester et livrer automatiquement, sur une infrastructure décrite par du code.', pour: 'GitHub Actions, Nginx, Terraform, services cloud.' }),
-    T('reseau', 'Réseaux', 'Rx', '#0c6a99', 'ops', ['reseaux', 'reseau-pratique', 'cyber-reseau'], { ensuite: ['cyber', 'kubernetes'], fiches: ['linux', 'securite'],
+    T('reseau', 'Réseaux', 'Rx', '#0c6a99', 'ops', ['reseaux', 'reseau-pratique', 'cyber-reseau'], { ensuite: ['cyber', 'kubernetes'], fiches: ['reseau', 'linux', 'securite'],
       quoi: 'Adresses, sous-réseaux, DNS, TCP, HTTP, pare-feu : comment les machines se parlent.', pour: 'Diagnostiquer une panne, sécuriser un serveur, concevoir une architecture.' }),
 
     T('algo', 'Algorithmes & structures', 'Al', '#7a3fb0', 'socle', ['ds', 'ds-code', 'complexite'], { prerequis: ['python'], ensuite: ['machine'], fiches: ['glossaire'], bac: 'python',
@@ -72,7 +72,7 @@
     T('architecture', 'Architecture & intégration', 'Ar', '#8a6a10', 'socle', ['architecture', 'deploiement', 'technos', 'carte', 'communication', 'bout-en-bout', 'piles', 'avenir'], { prerequis: ['api', 'sql'], ensuite: ['cicd'], fiches: ['web', 'glossaire'],
       quoi: 'Découper une application et relier ses morceaux : front, API, base, files, conteneurs.', pour: 'Concevoir un projet complet et justifier ses choix.' }),
 
-    T('cyber', 'Cybersécurité', 'Se', '#a4262c', 'special', ['cyber-bases', 'cyber-web', 'cyber-crypto', 'cyber-defense', 'cyber-journaux', 'cyber-reseau', 'cyber-pentest'], { prerequis: ['reseau', 'api', 'linux'], fiches: ['securite', 'linux'], bac: 'python',
+    T('cyber', 'Cybersécurité', 'Se', '#a4262c', 'special', ['cyber-bases', 'cyber-web', 'cyber-crypto', 'cyber-defense', 'cyber-journaux', 'cyber-reseau', 'cyber-pentest'], { prerequis: ['reseau', 'api', 'linux'], fiches: ['reseau', 'securite', 'linux'], bac: 'python',
       quoi: 'Attaquer pour apprendre à défendre, dans des laboratoires simulés.', pour: 'Développer sans failles, tester une application avec autorisation, réagir à un incident.' }),
     T('ia', 'IA & modèles', 'IA', '#b0307a', 'special', ['ia-maths', 'ia-ml', 'ia-dl', 'ia-entrainement', 'ia-llm', 'ia-outils'], { prerequis: ['python'], ensuite: ['api', 'docker'], outils: ['ml'], fiches: ['ia'], bac: 'python',
       quoi: 'Des maths de base jusqu\'à l\'entraînement et la mise en service d\'un modèle.', pour: 'Prédiction, classification, assistants, recherche documentaire.' }),

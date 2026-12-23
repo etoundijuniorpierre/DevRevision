@@ -1975,11 +1975,11 @@ ORDER BY reussis DESC;
         const words = v.split(' ').filter((w) => w.length > 1 && !/^(un|une|le|la|les|des|du|de|dans|sur|et|en|the|to|is|of)$/.test(w));
         const found = [];
         for (const s of sheets) for (const g of s.groupes) for (const it of g.items) {
-          const txt = itemTxt(it) + ' ' + sansAccent(g.titre + ' ' + s.titre), t = sansAccent(it.t), e = sansAccent(it.err);
+          const txt = itemTxt(it) + ' ' + sansAccent(g.titre + ' ' + s.titre + ' ' + (s.mots || '')), t = sansAccent(it.t), e = sansAccent(it.err);
           const hit = words.filter((w) => txt.includes(w)).length;
-          // Un message d'erreur collé contient des noms propres à l'utilisateur : la moitié des mots suffit.
-          if (!hit || hit < (e ? Math.ceil(words.length / 2) : words.length)) continue;
-          let n = hit * 4 + words.filter((w) => t.includes(w)).length * 6 + words.filter((w) => e && e.includes(w)).length * 8;
+          // Un message d'erreur collé contient des noms propres à l'utilisateur : la moitié des mots suffit. Une phrase tolère un mot absent.
+          if (!hit || hit < (e ? Math.ceil(words.length / 2) : words.length > 2 ? words.length - 1 : words.length)) continue;
+          let n = hit * 4 + (hit === words.length ? 14 : 0) + words.filter((w) => t.includes(w)).length * 6 + words.filter((w) => e && e.includes(w)).length * 8;
           if (txt.includes(v)) n += 25;
           if (e && (e.includes(v) || v.includes(e))) n += 60;
           found.push({ n, it, s, g });
