@@ -82,7 +82,7 @@ droits |= EXECUTER
 droits &= ~ECRIRE
 print(droits, bin(droits))`, '6 False\n5 0b101', '`|` ajoute une option, `& ~` la retire, `&` la teste. Ce sont exactement les droits de `chmod`.'),
     q('ram-ssd', 1, 'Ordres de grandeur', 'Environ combien de fois la mémoire vive est-elle plus rapide d\'accès qu\'un SSD ?', ['Mille fois', 'Deux fois', 'Dix fois', 'Dix millions de fois'], 'Environ 100 ns contre 100 µs. Le cache L1 répond en 1 ns, un disque dur en 10 ms, un serveur à l\'autre bout du monde en 150 ms.'),
-    q('simd', 3, 'Une instruction, plusieurs données', 'Que permet une instruction SIMD ?', ['Appliquer le même calcul à plusieurs nombres d\'un coup', 'Exécuter plusieurs programmes différents en même temps', 'Doubler la fréquence du processeur', 'Économiser la mémoire vive'], 'AVX2 additionne 8 flottants en une instruction. NumPy et les codecs vidéo s\'en servent ; le compilateur le fait parfois seul.'),
+    q('instruction-simd', 3, 'Une instruction, plusieurs données', 'Que permet une instruction SIMD ?', ['Appliquer le même calcul à plusieurs nombres d\'un coup', 'Exécuter plusieurs programmes différents en même temps', 'Doubler la fréquence du processeur', 'Économiser la mémoire vive'], 'AVX2 additionne 8 flottants en une instruction. NumPy et les codecs vidéo s\'en servent ; le compilateur le fait parfois seul.'),
     t('capacite', 1, 'Combien de valeurs ?', 'Combien de valeurs différentes tient-on dans 10 bits ?', ['1024'], '2¹⁰ = 1 024. Retenez aussi 2⁸ = 256, 2¹⁶ = 65 536 et 2³² ≈ 4,3 milliards.'),
   ]);
 
@@ -179,7 +179,7 @@ return r`, 'Une approximation de LRU avec un seul bit par page : c\'est (en plus
 
   // ===================================================================== Embarqué
   RD.extend('embarque', [
-    fn('registre', 2, 'Allumer, éteindre, inverser', 'Appliquez au registre 8 bits les ordres `+n` (bit n à 1), `-n` (à 0), `^n` (inverser). Renvoyez la valeur finale.', 'registre', 'valeur:int, ordres:str[] -> int',
+    fn('registre-ordres', 2, 'Allumer, éteindre, inverser', 'Appliquez au registre 8 bits les ordres `+n` (bit n à 1), `-n` (à 0), `^n` (inverser). Renvoyez la valeur finale.', 'registre', 'valeur:int, ordres:str[] -> int',
       [[[0, ['+0', '+3']], 9], [[255, ['-7', '^0']], 126], [[5, []], 5]],
       R`
 for o in ordres:
@@ -247,7 +247,7 @@ return "vert" if s < 30 else "orange" if s < 35 else "rouge"`, 'Une machine à �
       R`
 moyenne = actif / 60 + sommeil / 1000 * 59 / 60
 return int(mah / moyenne / 24 + 1e-9)`, 'Ici, c\'est le réveil qui coûte. Se réveiller toutes les dix minutes multiplierait l\'autonomie par près de dix.'),
-    fn('adc', 1, 'Du nombre à la tension', 'Un convertisseur de 10 bits (0 à 1023) mesure 0 à 5 V. Renvoyez la tension en **millivolts**, en entiers.', 'millivolts', 'lecture:int -> int',
+    fn('adc-millivolts', 1, 'Du nombre à la tension', 'Un convertisseur de 10 bits (0 à 1023) mesure 0 à 5 V. Renvoyez la tension en **millivolts**, en entiers.', 'millivolts', 'lecture:int -> int',
       [[[0], 0], [[1023], 5000], [[512], 2502], [[205], 1001]],
       R`return lecture * 5000 // 1023`, 'Multipliez avant de diviser. En C, `lecture * 5000` dépasse un `int` de 16 bits : écrivez `5000UL`.'),
     q('i2c-adresse', 2, 'Le capteur muet', 'Un capteur I2C ne répond pas. Quelle vérification faire en premier ?', ['Scanner le bus pour trouver son adresse', 'Remplacer tout de suite le microcontrôleur', 'Augmenter la tension jusqu\'à ce qu\'il réponde', 'Changer de langage de programmation'], 'Puis : SDA et SCL inversés, masse commune absente, résistances de tirage manquantes, 3,3 V contre 5 V.'),
