@@ -2,8 +2,11 @@
  * Message reçu : { id, init, code }  -> exécute init (schéma + données) puis code sur une base neuve en mémoire.
  * Réponse : { type:'done', results:[{columns, values}], changes, error }
  */
-const BASE = 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/';
-importScripts(BASE + 'sql-wasm.js');
+let BASE = '../vendor/sql.js/dist/';                                // copie locale : fonctionne sans Internet
+try { importScripts(BASE + 'sql-wasm.js'); } catch (e) {
+  BASE = 'https://cdn.jsdelivr.net/npm/sql.js@1.10.3/dist/';
+  importScripts(BASE + 'sql-wasm.js');
+}
 const SQLp = initSqlJs({ locateFile: (f) => BASE + f });
 
 function splitError(e) { return (e && e.message) || String(e); }
@@ -12,7 +15,7 @@ self.onmessage = async (ev) => {
   const { id, init, code, bytes } = ev.data;
   let SQL;
   try { SQL = await SQLp; } catch (e) {
-    self.postMessage({ id, type: 'done', error: 'Impossible de charger SQLite (connexion Internet ?) : ' + splitError(e) });
+    self.postMessage({ id, type: 'done', error: 'Impossible de charger SQLite : ' + splitError(e) });
     return;
   }
   self.postMessage({ id, type: 'ready' });

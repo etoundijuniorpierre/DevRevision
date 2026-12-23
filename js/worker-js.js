@@ -1,18 +1,20 @@
 /* RévisionDev — exécution JavaScript / TypeScript / React / Angular dans un Web Worker.
- * Les bibliothèques sont chargées à la demande depuis un CDN puis mises en cache par le navigateur.
+ * Les bibliothèques sont chargées à la demande depuis vendor/ (copie locale : fonctionne sans Internet).
  */
-const CDN = {
-  ts: 'https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/typescript.js',
-  react: 'https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.development.js',
-  scheduler: 'https://cdn.jsdelivr.net/npm/scheduler@0.23.2/umd/scheduler.development.js',
-  schedmock: 'https://cdn.jsdelivr.net/npm/scheduler@0.23.2/umd/scheduler-unstable_mock.development.js',
-  rtr: 'https://cdn.jsdelivr.net/npm/react-test-renderer@18.3.1/umd/react-test-renderer.development.js',
-  rxjs: 'https://cdn.jsdelivr.net/npm/rxjs@7.8.1/dist/bundles/rxjs.umd.min.js',
+const LIBS = {
+  ts: 'typescript@5.6.3/lib/typescript.js',
+  react: 'react@18.3.1/umd/react.development.js',
+  scheduler: 'scheduler@0.23.2/umd/scheduler.development.js',
+  schedmock: 'scheduler@0.23.2/umd/scheduler-unstable_mock.development.js',
+  rtr: 'react-test-renderer@18.3.1/umd/react-test-renderer.development.js',
+  rxjs: 'rxjs@7.8.1/dist/bundles/rxjs.umd.min.js',
 };
 const loaded = {};
 function need(name) {
   if (loaded[name]) return;
-  importScripts(CDN[name]);
+  try { importScripts('../vendor/' + LIBS[name].replace(/@[\d.]+\//, '/')); } catch (e) {
+    importScripts('https://cdn.jsdelivr.net/npm/' + LIBS[name]);   // copie locale absente : secours en ligne
+  }
   loaded[name] = true;
 }
 
@@ -165,7 +167,7 @@ function makeAngular() {
 }
 
 // --- vérification de types TypeScript (module TypeScript uniquement) ---
-const LIBBASE = 'https://cdn.jsdelivr.net/npm/typescript@5.6.3/lib/';
+const LIBBASE = '../vendor/typescript/lib/';
 const libText = {};
 const libSF = {};
 function getLib(name) {
@@ -291,7 +293,7 @@ self.onmessage = async (ev) => {
   } catch (e) {
     let msg = __errmsg(e);
     if (e instanceof SyntaxError) msg = 'Erreur de syntaxe : ' + e.message;
-    if (/importScripts|NetworkError|Failed to execute/.test(msg)) msg = 'Impossible de charger le compilateur depuis Internet (connexion requise la première fois).\n' + msg;
+    if (/importScripts|NetworkError|Failed to execute/.test(msg)) msg = 'Impossible de charger le compilateur. Page « Outils » > « Préparer le mode hors ligne ».\n' + msg;
     err.push(msg);
     self.postMessage({ id, type: 'done', stdout: out.join('\n'), stderr: err.join('\n'), exit: 1 });
   }

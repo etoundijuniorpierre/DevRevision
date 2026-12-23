@@ -71,7 +71,7 @@
         const w = this._w[kind];
         const id = ++this._id;
         let timer = null;
-        const loadTimer = setTimeout(() => finish({ stdout: '', stderr: 'Chargement du moteur trop long (connexion Internet ?).', exit: -1 }, true), 120000);
+        const loadTimer = setTimeout(() => finish({ stdout: '', stderr: 'Chargement du moteur trop long. Rechargez la page, puis réessayez.', exit: -1 }, true), 120000);
         const finish = (res, kill) => {
           clearTimeout(timer); clearTimeout(loadTimer);
           w.removeEventListener('message', onMsg);

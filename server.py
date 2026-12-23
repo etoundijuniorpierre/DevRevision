@@ -7,31 +7,42 @@ RévisionDev - serveur local.
 - Exécute le code des exercices sur VOTRE machine (uniquement sur 127.0.0.1) :
   Python, Java, Kotlin, C, C++, Rust, Go, C#, Dart, Bash, Node.
 - Enregistre la progression dans une base SQLite : progression.db (à côté de ce fichier).
-- Installe à la demande les outils manquants (winget sous Windows, pip pour les bibliothèques Python).
+- Installe les outils manquants (winget sous Windows, pip pour les bibliothèques Python).
+- Garde une copie locale des bibliothèques de l'interface (dossier vendor/) : la plateforme marche hors ligne.
+- Sauvegarde la base chaque jour dans sauvegardes/.
 
-Lancement :  python server.py          (ouvre le navigateur)
+Lancement :  python server.py                    (ouvre le navigateur)
              python server.py --no-browser --port 8765
+             python server.py --preparer         (télécharge les bibliothèques du mode hors ligne, puis s'arrête)
+             python server.py --db autre.db      (utilise une autre base de progression)
 Compatible Python 3.7+ (bibliothèque standard uniquement).
 """
+import base64
 import glob
+import hashlib
 import http.server
+import io
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.request
 import webbrowser
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 OUTILS = os.path.join(ROOT, "outils")              # outils téléchargés par la plateforme (Kotlin…)
-DB_PATH = os.path.join(ROOT, "progression.db")
+DB_PATH = os.environ.get("RD_DB") or os.path.join(ROOT, "progression.db")
+VENDOR = os.path.join(ROOT, "vendor")              # bibliothèques de l'interface, embarquées pour le hors ligne
 HOST = "127.0.0.1"
 PORT = 8765
 MAX_BODY = 4 * 1024 * 1024    # 4 Mo max par requête
@@ -178,64 +189,100 @@ def find_gcc():
     return {"gcc": g, "gpp": gpp if os.path.isfile(gpp) else shutil.which("g++"), "bin": os.path.dirname(g)}
 
 
-def detect_tools():
-    refresh_path()
-    tools = {}
-    tools["python"] = {"cmd": [sys.executable, "-X", "utf8", "-I"],
-                       "version": "Python %d.%d.%d" % sys.version_info[:3]}
+def _d_java():
     jdk = find_jdk()
     if jdk:
-        tools["java"] = {"javac": jdk[1], "java": jdk[2], "version": jdk[3], "major": jdk[0],
-                         "home": os.path.dirname(os.path.dirname(jdk[1]))}
-    node = shutil.which("node")
-    if node:
-        v = _version([node, "--version"])
-        if v:
-            tools["node"] = {"cmd": [node], "version": "Node " + v}
+        return {"java": {"javac": jdk[1], "java": jdk[2], "version": jdk[3], "major": jdk[0],
+                         "home": os.path.dirname(os.path.dirname(jdk[1]))}}
+
+
+def _d_simple(key, path, args, make):
+    """Outil détecté par son chemin, puis confirmé en lui demandant sa version."""
+    v = _version([path] + args) if path else None
+    return {key: dict(make(path), version=v)} if v else None
+
+
+def _d_node():
+    r = _d_simple("node", shutil.which("node"), ["--version"], lambda p: {"cmd": [p]})
+    if r:
+        r["node"]["version"] = "Node " + r["node"]["version"]
+    return r
+
+
+def _d_dart():
     dart = _first([shutil.which("dart"), shutil.which("dart.bat")] +
                   (_globs(r"C:\Program Files\Dart\dart-sdk\bin\dart.exe", r"C:\tools\dart-sdk\bin\dart.exe",
                           r"%LOCALAPPDATA%\Microsoft\WinGet\Packages\Google.DartSDK*\dart-sdk\bin\dart.exe") if WIN else []))
-    if dart:
-        v = _version([dart, "--version"])
-        if v:
-            tools["dart"] = {"cmd": [dart, "run"], "version": v}
+    return _d_simple("dart", dart, ["--version"], lambda p: {"cmd": [p, "run"]})
+
+
+def _d_gcc():
     g = find_gcc()
-    if g:
-        v = _version([g["gcc"], "--version"])
-        if v:
-            tools["c"] = {"cc": g["gcc"], "bin": g["bin"], "version": v}
-            if g["gpp"]:
-                tools["cpp"] = {"cxx": g["gpp"], "bin": g["bin"], "version": v.replace("gcc", "g++")}
+    v = _version([g["gcc"], "--version"]) if g else None
+    if not v:
+        return None
+    out = {"c": {"cc": g["gcc"], "bin": g["bin"], "version": v}}
+    if g["gpp"]:
+        out["cpp"] = {"cxx": g["gpp"], "bin": g["bin"], "version": v.replace("gcc", "g++")}
+    return out
+
+
+def _d_rust():
     rustc = _first([shutil.which("rustc"), os.path.expanduser("~/.cargo/bin/rustc" + EXE)] +
                    (_globs(r"C:\Program Files\Rust*\bin\rustc.exe") if WIN else []))
-    if rustc:
-        v = _version([rustc, "--version"])
-        if v:
-            tools["rust"] = {"rustc": rustc, "version": v}
+    return _d_simple("rust", rustc, ["--version"], lambda p: {"rustc": p})
+
+
+def _d_go():
     go = _first([shutil.which("go")] + ([r"C:\Program Files\Go\bin\go.exe"] if WIN else ["/usr/local/go/bin/go"]))
-    if go:
-        v = _version([go, "version"])
-        if v:
-            tools["go"] = {"go": go, "version": v}
+    return _d_simple("go", go, ["version"], lambda p: {"go": p})
+
+
+def _d_csharp():
     dn = find_dotnet()
-    if dn:
-        tools["csharp"] = dn
+    return {"csharp": dn} if dn else None
+
+
+def _d_kotlin():
     kotlinc = _first([shutil.which("kotlinc"), shutil.which("kotlinc.bat"),
                       os.path.join(OUTILS, "kotlinc", "bin", "kotlinc.bat" if WIN else "kotlinc")])
-    if kotlinc and "java" in tools:
-        tools["kotlin"] = {"kotlinc": kotlinc, "version": "Kotlin (kotlinc)"}
-        v = _version([kotlinc, "-version"], env=_java_env(tools))
-        if v:
-            tools["kotlin"]["version"] = v.replace("info: ", "")
+    if not kotlinc:
+        return None
+    v = "kotlinc"
+    try:        # build.txt évite de démarrer une machine virtuelle Java juste pour lire la version
+        with open(os.path.join(os.path.dirname(os.path.dirname(kotlinc)), "build.txt"), encoding="utf-8") as fh:
+            v = "kotlinc " + fh.read().strip()
+    except OSError:
+        pass
+    return {"kotlin": {"kotlinc": kotlinc, "version": v}}
+
+
+def _d_bash():
     bash = _first(([r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"] if WIN else []) +
                   ([] if WIN else [shutil.which("bash")]))
-    if bash:
-        v = _version([bash, "--version"])
-        if v:
-            tools["bash"] = {"bash": bash, "version": v}
-    docker = shutil.which("docker")
+    return _d_simple("bash", bash, ["--version"], lambda p: {"bash": p})
+
+
+def _d_docker():
+    out = {}
+    docker, kubectl = shutil.which("docker"), shutil.which("kubectl")
     if docker:
-        tools["docker"] = {"docker": docker, "version": _version([docker, "--version"]) or "Docker"}
+        out["docker"] = {"docker": docker, "version": _version([docker, "--version"]) or "Docker"}
+    if kubectl:
+        out["kubectl"] = {"kubectl": kubectl, "version": "kubectl"}
+    return out
+
+
+def detect_tools():
+    """Tous les outils sont cherchés en même temps : le démarrage dure le temps du plus lent, pas la somme."""
+    refresh_path()
+    tools = {"python": {"cmd": [sys.executable, "-X", "utf8"], "version": "Python %d.%d.%d" % sys.version_info[:3]}}
+    finders = [_d_java, _d_node, _d_dart, _d_gcc, _d_rust, _d_go, _d_csharp, _d_kotlin, _d_bash, _d_docker]
+    with ThreadPoolExecutor(len(finders)) as pool:
+        for found in pool.map(lambda f: f(), finders):
+            tools.update(found or {})
+    if "java" not in tools:
+        tools.pop("kotlin", None)
     return tools
 
 
@@ -247,14 +294,20 @@ def _java_env(tools):
     return env
 
 
-def ml_status():
-    code = "import importlib.util as u;print(','.join(m for m in ('numpy','pandas','sklearn') if u.find_spec(m)))"
-    try:
-        p = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           timeout=20, creationflags=NO_WINDOW)
-        return [x for x in p.stdout.decode().strip().split(",") if x]
-    except Exception:
-        return []
+_PYMODS = {}
+
+
+def py_modules(*names):
+    """Bibliothèques Python présentes (résultat gardé en mémoire, vidé après une installation)."""
+    if names not in _PYMODS:
+        code = "import importlib.util as u;print(','.join(m for m in %r if u.find_spec(m)))" % (names,)
+        try:
+            p = subprocess.run([sys.executable, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               timeout=20, creationflags=NO_WINDOW)
+            _PYMODS[names] = [x for x in p.stdout.decode().strip().split(",") if x]
+        except Exception:
+            return []
+    return _PYMODS[names]
 
 
 def docker_running():
@@ -293,14 +346,20 @@ CATALOG = {
     "node":   {"label": "Node.js", "langs": ["node"], "winget": "OpenJS.NodeJS.LTS", "apt": "nodejs", "brew": "node", "size": "30 Mo"},
     "docker": {"label": "Docker Desktop", "langs": ["docker"], "winget": "Docker.DockerDesktop", "brew": "--cask docker", "size": "600 Mo"},
     "ml":     {"label": "NumPy, pandas, scikit-learn (IA)", "langs": ["ml"], "pip": ["numpy", "pandas", "scikit-learn"], "size": "120 Mo"},
+    "torch":  {"label": "PyTorch (entraîner de vrais réseaux de neurones)", "langs": ["torch"], "pip": ["torch"], "size": "900 Mo", "optionnel": True},
+    "kubectl": {"label": "kubectl (client Kubernetes)", "langs": ["kubectl"], "winget": "Kubernetes.kubectl", "brew": "kubectl", "size": "60 Mo", "optionnel": True},
 }
+CATALOG["docker"]["optionnel"] = True     # les exercices Docker sont simulés : moteur réel facultatif, redémarrage nécessaire
+CATALOG["node"]["optionnel"] = True       # JavaScript s'exécute dans le navigateur
 INSTALLS = {}          # clé -> {"state": "running|done|error", "log": [...], "t": ...}
 INSTALL_LOCK = threading.Lock()
 
 
 def _tool_ok(key):
     if key == "ml":
-        return len(ml_status()) == 3
+        return len(py_modules("numpy", "pandas", "sklearn")) == 3
+    if key == "torch":
+        return bool(py_modules("torch"))
     return all(l in TOOLS for l in CATALOG[key]["langs"])
 
 
@@ -309,7 +368,7 @@ def tools_status():
     for k, c in CATALOG.items():
         st = INSTALLS.get(k, {})
         out[k] = {"label": c["label"], "langs": c["langs"], "ok": _tool_ok(k), "size": c.get("size"),
-                  "state": st.get("state"), "log": st.get("log", [])[-12:],
+                  "optionnel": bool(c.get("optionnel")), "needs": c.get("needs"), "state": st.get("state"), "log": st.get("log", [])[-12:],
                   "how": "winget" if c.get("winget") and WIN else "pip" if c.get("pip") else "zip" if c.get("zip") else "manuel"}
         if k == "docker" and out[k]["ok"]:
             out[k]["running"] = docker_running()
@@ -383,15 +442,148 @@ def _install_worker(key):
         log.append("Erreur : %s" % e)
 
 
-def start_install(key):
-    if key not in CATALOG:
-        return {"error": "outil inconnu"}
+INSTALL_QUEUE = []
+
+
+def _size_mo(key):
+    m = re.search(r"(\d+)", CATALOG[key].get("size") or "")
+    return int(m.group(1)) if m else 0
+
+
+def _install_loop():
+    """Une installation à la fois : winget et l'installateur Windows refusent d'en mener deux en parallèle."""
+    while True:
+        with INSTALL_LOCK:
+            if not INSTALL_QUEUE:
+                return
+            key = INSTALL_QUEUE[0]
+            INSTALLS[key]["state"] = "running"
+        _install_worker(key)
+        _PYMODS.clear()
+        with INSTALL_LOCK:
+            INSTALL_QUEUE.pop(0)
+
+
+def start_install(*keys):
+    """Ajoute des outils (et leurs dépendances) à la file. Renvoie ceux qui sont réellement ajoutés."""
+    todo = []
+    for key in keys:
+        if key not in CATALOG:
+            return {"error": "outil inconnu : %s" % key}
+        dep = CATALOG[key].get("needs")
+        for k in ([dep] if dep else []) + [key]:
+            if k not in todo and (k == key or not _tool_ok(k)):
+                todo.append(k)
+    need = sum(_size_mo(k) for k in todo) * 3      # téléchargement + extraction + marge
+    free = shutil.disk_usage(ROOT).free // (1024 * 1024)
+    if todo and free < need + 500:
+        return {"error": "Espace disque insuffisant : %d Mo libres, environ %d Mo nécessaires." % (free, need + 500)}
     with INSTALL_LOCK:
-        cur = INSTALLS.get(key)
-        if cur and cur.get("state") == "running":
-            return {"state": "running"}
-        INSTALLS[key] = {"state": "running", "log": [], "t": time.time()}
-    threading.Thread(target=_install_worker, args=(key,), daemon=True).start()
+        idle = not INSTALL_QUEUE
+        added = [k for k in todo if k not in INSTALL_QUEUE]
+        for k in added:
+            INSTALLS[k] = {"state": "queued", "log": [], "t": time.time()}
+            INSTALL_QUEUE.append(k)
+    if idle and added:
+        threading.Thread(target=_install_loop, daemon=True).start()
+    return {"state": "running", "added": added}
+
+
+def prepare_tools(keys):
+    """Préparation automatique d'une technologie : installe seulement ce qui manque et qui n'a pas déjà échoué."""
+    todo = [k for k in keys if k in CATALOG and not _tool_ok(k) and INSTALLS.get(k, {}).get("state") != "error"
+            and (CATALOG[k].get("winget") and WIN or CATALOG[k].get("pip") or CATALOG[k].get("zip"))]
+    return start_install(*todo) if todo else {"state": "ok", "added": []}
+
+
+# =====================================================================
+#  Mode hors ligne : bibliothèques de l'interface copiées dans vendor/
+# =====================================================================
+NPM = "https://registry.npmjs.org/%s/-/%s-%s.tgz"
+_CM = ["lib/codemirror.js", "lib/codemirror.css", "theme/material-darker.css", "addon/mode/simple.js", "addon/edit/matchbrackets.js",
+       "addon/edit/closebrackets.js", "addon/comment/comment.js", "addon/selection/active-line.js", "addon/runmode/runmode.js"] + \
+      ["mode/%s/%s.js" % (m, m) for m in ("python", "clike", "javascript", "xml", "jsx", "dart", "go", "rust", "shell", "yaml", "dockerfile", "sql", "css", "htmlmixed")]
+# (paquet, version, empreinte sha512 publiée par npm, fichiers gardés : liste ou expression régulière)
+VENDORS = [
+    ("codemirror", "5.65.16", "sha512-br21LjYmSlVL0vFCPWPfhzUCT34FM/pAdK7rRIZwa0rrtrIdotvP4Oh4GUHsu2E3IrQMCfRkL/fN3ytMNxVQvg==", _CM),
+    ("typescript", "5.6.3", "sha512-hjcS1mhfuyi4WW8IWtjP7brDrG2cuDZukyrYrSauoXGNgx0S7zceP07adYkJycEr56BOUTNPzbInooiN3fn1qw==", r"lib/(typescript\.js|lib\.(es\d[\w.]*|decorators[\w.]*)\.d\.ts)$"),
+    ("react", "18.3.1", "sha512-wS+hAgJShR0KhEvPJArfuPVN1+Hz1t0Y6n5jLrGQbkb4urgPE/0Rve+1kMB1v/oWgHgm4WIcV+i7F2pTVj+2iQ==", ["umd/react.development.js"]),
+    ("scheduler", "0.23.2", "sha512-UOShsPwz7NrMUqhR6t0hWjFduvOzbtv7toDH1/hIrfRNIDBnnBWd0CwJTGvTpngVlmwGCdP9/Zl/tVrDqcuYzQ==", ["umd/scheduler.development.js", "umd/scheduler-unstable_mock.development.js"]),
+    ("react-test-renderer", "18.3.1", "sha512-KkAgygexHUkQqtvvx/otwxtuFu5cVjfzTCtjXLH9boS19/Nbtg84zS7wIQn39G8IlrhThBpQsMKkq5ZHZIYFXA==", ["umd/react-test-renderer.development.js"]),
+    ("rxjs", "7.8.1", "sha512-AA3TVj+0A2iuIoQkWEK/tqFjBq2j+6PO6Y0zJcvzLAFhEFIO3HL0vls9hWLncZbAAbK0mar7oZ4V079I/qPMxg==", ["dist/bundles/rxjs.umd.min.js"]),
+    ("sql.js", "1.10.3", "sha512-H46aWtQkdyjZwFQgraUruy5h/DyJBbAK3EA/WEMqiqF6PGPfKBSKBj/er3dVyYqVIoYfRf5TFM/loEjtQIrqJg==", ["dist/sql-wasm.js", "dist/sql-wasm.wasm"]),
+]
+OFFLINE = {"state": None, "log": []}
+
+
+def vendor_missing():
+    """Paquets absents ou incomplets (un fichier témoin « .version » est écrit en dernier)."""
+    out = []
+    for name, ver, _, _ in VENDORS:
+        try:
+            with open(os.path.join(VENDOR, name, ".version"), encoding="utf-8") as fh:
+                ok = fh.read().strip() == ver
+        except OSError:
+            ok = False
+        if not ok:
+            out.append(name)
+    return out
+
+
+def vendor_install(log=print):
+    missing = vendor_missing()
+    for name, ver, integrity, keep in VENDORS:
+        if name not in missing:
+            continue
+        url = NPM % (name, name, ver)
+        log("Téléchargement de %s %s…" % (name, ver))
+        with urllib.request.urlopen(url, timeout=60) as r:
+            data = r.read()
+        got = "sha512-" + base64.b64encode(hashlib.sha512(data).digest()).decode()
+        if got != integrity:
+            raise RuntimeError("Empreinte inattendue pour %s : fichier refusé (%s)." % (name, got))
+        dest = os.path.join(VENDOR, name)
+        shutil.rmtree(dest, ignore_errors=True)
+        n = 0
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            for m in tar.getmembers():
+                rel = m.name.split("/", 1)[-1]
+                if not m.isfile() or ".." in rel or rel.startswith("/"):
+                    continue
+                wanted = re.match(keep, rel) if isinstance(keep, str) else rel in keep
+                if not wanted and rel.upper() not in ("LICENSE", "LICENSE.MD", "LICENSE.TXT"):
+                    continue
+                f = os.path.join(dest, *rel.split("/"))
+                os.makedirs(os.path.dirname(f), exist_ok=True)
+                with open(f, "wb") as fh:
+                    fh.write(tar.extractfile(m).read())
+                n += 1
+        with open(os.path.join(dest, ".version"), "w", encoding="utf-8") as fh:
+            fh.write(ver)
+        log("  %d fichiers copiés dans vendor/%s" % (n, name))
+    return vendor_missing()
+
+
+def offline_status():
+    miss = vendor_missing()
+    size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(VENDOR) for f in fs) if os.path.isdir(VENDOR) else 0
+    return {"ready": not miss, "missing": miss, "packages": ["%s %s" % (v[0], v[1]) for v in VENDORS],
+            "size": size, "state": OFFLINE["state"], "log": OFFLINE["log"][-8:]}
+
+
+def offline_prepare():
+    if OFFLINE["state"] == "running":
+        return {"state": "running"}
+    OFFLINE.update(state="running", log=[])
+
+    def work():
+        try:
+            vendor_install(OFFLINE["log"].append)
+            OFFLINE["state"] = "done"
+        except Exception as e:
+            OFFLINE["state"] = "error"
+            OFFLINE["log"].append("Erreur : %s" % e)
+    threading.Thread(target=work, daemon=True).start()
     return {"state": "running"}
 
 
@@ -560,11 +752,38 @@ CREATE TABLE IF NOT EXISTS etat (
   valeur TEXT NOT NULL,                     -- JSON
   maj    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS historique (       -- chaque soumission, jamais écrasée
+  id        INTEGER PRIMARY KEY AUTOINCREMENT,
+  exercice  TEXT NOT NULL,
+  module    TEXT NOT NULL,
+  reussi    INTEGER NOT NULL CHECK (reussi IN (0, 1)),
+  quand     INTEGER NOT NULL,               -- horodatage (ms)
+  UNIQUE (exercice, quand)
+);
+CREATE INDEX IF NOT EXISTS idx_historique_module ON historique(module, reussi);
+CREATE TABLE IF NOT EXISTS revisions (        -- répétition espacée (boîtes de Leitner)
+  exercice   TEXT PRIMARY KEY,
+  boite      INTEGER NOT NULL DEFAULT 1,    -- 1 à 6 : plus la boîte est haute, plus l'intervalle est long
+  prochaine  TEXT NOT NULL,                 -- AAAA-MM-JJ
+  maj        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_revisions_date ON revisions(prochaine);
+CREATE TABLE IF NOT EXISTS notes (            -- notes personnelles, par exercice ou par leçon
+  cible  TEXT PRIMARY KEY,
+  texte  TEXT NOT NULL,
+  maj    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS favoris (
+  cible  TEXT PRIMARY KEY,
+  maj    INTEGER NOT NULL
+);
 CREATE VIEW IF NOT EXISTS v_modules AS
   SELECT module, COUNT(*) AS commences, SUM(statut >= 2) AS reussis, SUM(echecs) AS echecs
   FROM exercices GROUP BY module;
 """
 DB_LOCK = threading.Lock()
+SCHEMA_VERSION = 2
+BACKUP_KEEP = 14            # nombre de sauvegardes gardées
 _DB = None
 
 
@@ -572,9 +791,80 @@ def db():
     global _DB
     if _DB is None:
         _DB = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _DB.execute("PRAGMA journal_mode = WAL")          # lectures et écritures en parallèle, résiste à une coupure
+        _DB.execute("PRAGMA synchronous = NORMAL")
         _DB.executescript(SCHEMA)
+        _DB.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
         _DB.commit()
     return _DB
+
+
+def backup_dir():
+    return os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "sauvegardes")
+
+
+def backup_now(tag=None):
+    """Copie cohérente de la base (API de sauvegarde de SQLite), même pendant une écriture."""
+    d = backup_dir()
+    os.makedirs(d, exist_ok=True)
+    name = "progression-%s.db" % (tag or time.strftime("%Y-%m-%d_%H%M%S"))
+    with DB_LOCK:
+        dst = sqlite3.connect(os.path.join(d, name))
+        try:
+            db().backup(dst)
+        finally:
+            dst.close()
+    for old in backups_list()[BACKUP_KEEP:]:
+        os.remove(os.path.join(d, old["name"]))
+    return name
+
+
+def backups_list():
+    d = backup_dir()
+    if not os.path.isdir(d):
+        return []
+    fs = [f for f in os.listdir(d) if re.match(r"^progression-[\w-]+\.db$", f)]
+    out = [{"name": f, "size": os.path.getsize(os.path.join(d, f)), "t": int(os.path.getmtime(os.path.join(d, f)) * 1000)} for f in fs]
+    return sorted(out, key=lambda x: -x["t"])
+
+
+def backup_daily():
+    today = time.strftime("%Y-%m-%d")
+    if not any(b["name"].startswith("progression-" + today) for b in backups_list()):
+        with DB_LOCK:
+            empty = not db().execute("SELECT EXISTS(SELECT 1 FROM exercices) OR EXISTS(SELECT 1 FROM etat)").fetchone()[0]
+        if not empty:
+            backup_now(today)
+
+
+def backup_restore(name):
+    if name not in [b["name"] for b in backups_list()]:
+        return {"error": "sauvegarde inconnue"}
+    backup_now("avant-restauration-" + time.strftime("%H%M%S"))
+    src = sqlite3.connect(os.path.join(backup_dir(), name))
+    try:
+        with DB_LOCK:
+            src.backup(db())
+            db().executescript(SCHEMA)
+            db().commit()
+    finally:
+        src.close()
+    return {"ok": True}
+
+
+def stats_get():
+    """Statistiques calculées en SQL à partir de l'historique des soumissions."""
+    with DB_LOCK:
+        c = db()
+        mods = [{"module": r[0], "essais": r[1], "reussis": r[2]} for r in c.execute(
+            "SELECT module, COUNT(*), SUM(reussi) FROM historique GROUP BY module ORDER BY COUNT(*) DESC")]
+        hard = [{"id": r[0], "echecs": r[1]} for r in c.execute(
+            "SELECT exercice, COUNT(*) AS n FROM historique WHERE reussi = 0 GROUP BY exercice ORDER BY n DESC LIMIT 10")]
+        total = c.execute("SELECT COUNT(*), COALESCE(SUM(reussi), 0) FROM historique").fetchone()
+        tables = {t: c.execute("SELECT COUNT(*) FROM " + t).fetchone()[0]
+                  for t in ("exercices", "historique", "activite", "revisions", "notes", "favoris", "etat")}
+    return {"modules": mods, "difficiles": hard, "soumissions": total[0], "reussies": total[1], "tables": tables,
+            "size": os.path.getsize(DB_PATH), "db": DB_PATH, "sqlite": sqlite3.sqlite_version, "backups": backups_list()}
 
 
 def progress_get():
@@ -604,15 +894,21 @@ def progress_get():
             except ValueError:
                 pass
         days = {r[0]: {"r": r[1], "xp": r[2], "a": r[3]} for r in c.execute("SELECT jour, reussis, xp, tentatives FROM activite")}
-        return {"ex": ex, "kv": kv, "days": days, "db": DB_PATH, "sqlite": sqlite3.sqlite_version}
+        srs = {r[0]: {"b": r[1], "d": r[2]} for r in c.execute("SELECT exercice, boite, prochaine FROM revisions")}
+        notes = {r[0]: r[1] for r in c.execute("SELECT cible, texte FROM notes")}
+        fav = {r[0]: 1 for r in c.execute("SELECT cible FROM favoris")}
+        return {"ex": ex, "kv": kv, "days": days, "srs": srs, "notes": notes, "fav": fav, "db": DB_PATH, "sqlite": sqlite3.sqlite_version}
 
 
 def progress_put(body):
     now = int(time.time() * 1000)
+    if body.get("reset"):
+        backup_now("avant-remise-a-zero-" + time.strftime("%Y%m%d-%H%M%S"))
     with DB_LOCK:
         c = db()
         if body.get("reset"):
-            c.executescript("DELETE FROM exercices; DELETE FROM etat; DELETE FROM activite;")
+            c.executescript("DELETE FROM exercices; DELETE FROM etat; DELETE FROM activite; DELETE FROM revisions;"
+                            "DELETE FROM notes; DELETE FROM favoris; DELETE FROM historique;")
         for eid, o in (body.get("ex") or {}).items():
             if not isinstance(o, dict):
                 continue
@@ -630,6 +926,23 @@ def progress_put(body):
             c.execute("""INSERT INTO activite(jour, reussis, xp, tentatives) VALUES (?,?,?,?)
                          ON CONFLICT(jour) DO UPDATE SET reussis=excluded.reussis, xp=excluded.xp, tentatives=excluded.tentatives""",
                       (d, int(o.get("r") or 0), int(o.get("xp") or 0), int(o.get("a") or 0)))
+        for h in body.get("hist") or []:            # [exercice, réussi, horodatage]
+            c.execute("INSERT OR IGNORE INTO historique(exercice, module, reussi, quand) VALUES (?,?,?,?)",
+                      (h[0], h[0].split(":")[0], 1 if h[1] else 0, int(h[2])))
+        for eid, o in (body.get("srs") or {}).items():
+            c.execute("INSERT INTO revisions(exercice, boite, prochaine, maj) VALUES (?,?,?,?) "
+                      "ON CONFLICT(exercice) DO UPDATE SET boite=excluded.boite, prochaine=excluded.prochaine, maj=excluded.maj",
+                      (eid, int(o["b"]), o["d"], now))
+        for k, v in (body.get("notes") or {}).items():
+            if v and v.strip():
+                c.execute("INSERT INTO notes(cible, texte, maj) VALUES (?,?,?) ON CONFLICT(cible) DO UPDATE SET texte=excluded.texte, maj=excluded.maj", (k, v, now))
+            else:
+                c.execute("DELETE FROM notes WHERE cible = ?", (k,))
+        for k, v in (body.get("fav") or {}).items():
+            if v:
+                c.execute("INSERT OR IGNORE INTO favoris(cible, maj) VALUES (?,?)", (k, now))
+            else:
+                c.execute("DELETE FROM favoris WHERE cible = ?", (k,))
         c.commit()
     return {"ok": True}
 
@@ -650,13 +963,22 @@ def progress_bytes():
 # =====================================================================
 #  HTTP
 # =====================================================================
+class Server(http.server.ThreadingHTTPServer):
+    # La page demande des dizaines de fichiers d'un coup : avec la file par défaut (5), Windows coupait des connexions.
+    request_queue_size = 256
+    daemon_threads = True
+
+
 class Handler(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"      # connexions persistantes : chargement plus rapide
+    timeout = 60
     extensions_map = dict(http.server.SimpleHTTPRequestHandler.extensions_map)
     extensions_map.update({".js": "application/javascript; charset=utf-8",
                            ".css": "text/css; charset=utf-8",
                            ".html": "text/html; charset=utf-8",
                            ".json": "application/json; charset=utf-8",
-                           ".svg": "image/svg+xml"})
+                           ".svg": "image/svg+xml",
+                           ".wasm": "application/wasm"})
 
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=ROOT, **kw)
@@ -695,8 +1017,33 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             raise ValueError("requête trop longue")
         return json.loads(self.rfile.read(n).decode("utf-8") or "{}")
 
+    def _host_ok(self):
+        """Refuse un nom d'hôte étranger : bloque les attaques par « DNS rebinding » depuis un site web."""
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+        if host in ("127.0.0.1", "localhost"):
+            return True
+        self._json(403, {"error": "hôte refusé"})
+        return False
+
+    def do_HEAD(self):
+        if self._host_ok() and not self._private():
+            super().do_HEAD()
+
+    def _private(self):
+        """La base, les sauvegardes et le code du serveur ne sont pas des fichiers du site."""
+        path = os.path.normcase(self.translate_path(self.path))
+        rel = os.path.relpath(path, os.path.normcase(ROOT)).replace(os.sep, "/")
+        first = rel.split("/")[0]
+        if rel != "." and first not in ("index.html", "css", "js", "data", "cours", "notions", "biblio", "vendor"):
+            self._json(404, {"error": "introuvable"})
+            return True
+        return False
+
     def do_GET(self):
+        if not self._host_ok():
+            return
         if self.path.startswith("/api/health"):
+            TOOLS_READY.wait(30)
             return self._json(200, {"ok": True, "tools": {k: v["version"] for k, v in TOOLS.items()},
                                     "progress": "sqlite", "sqlite": sqlite3.sqlite_version, "os": sys.platform})
         if self.path.startswith("/api/progress.db"):
@@ -709,12 +1056,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         if self.path.startswith("/api/progress"):
             return self._json(200, progress_get())
+        if self.path.startswith("/api/stats"):
+            return self._json(200, stats_get())
         if self.path.startswith("/api/tools"):
             return self._json(200, tools_status())
-        return super().do_GET()
+        if self.path.startswith("/api/offline"):
+            return self._json(200, offline_status())
+        if not self._private():
+            super().do_GET()
 
     def do_POST(self):
-        if not self._local_only():
+        if not self._host_ok() or not self._local_only():
+            self.close_connection = True      # le corps n'a pas été lu : la connexion ne peut pas resservir
             return
         try:
             body = self._body()
@@ -728,30 +1081,91 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._json(200, progress_put(body))
         if self.path.startswith("/api/install"):
             return self._json(200, start_install(body.get("tool", "")))
+        if self.path.startswith("/api/prepare"):
+            return self._json(200, prepare_tools(body.get("tools") or []))
+        if self.path.startswith("/api/offline"):
+            return self._json(200, offline_prepare())
+        if self.path.startswith("/api/backup"):
+            return self._json(200, {"name": backup_now()})
+        if self.path.startswith("/api/restore"):
+            return self._json(200, backup_restore(body.get("name", "")))
         if self.path.startswith("/api/docker/start"):
             return self._json(200, start_docker())
         if self.path.startswith("/api/redetect"):
             global TOOLS
+            _PYMODS.clear()
             TOOLS = detect_tools()
             return self._json(200, {"tools": {k: v["version"] for k, v in TOOLS.items()}})
         self._json(404, {"error": "inconnu"})
 
 
+def _port_state(port):
+    """'libre', 'revisiondev' (la plateforme tourne déjà) ou 'pris'. Windows laisse deux programmes ouvrir le même port : on vérifie avant."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        if s.connect_ex((HOST, port)) != 0:
+            return "libre"
+    try:
+        with urllib.request.urlopen("http://%s:%d/api/health" % (HOST, port), timeout=35) as r:
+            return "revisiondev" if json.loads(r.read().decode("utf-8")).get("progress") == "sqlite" else "pris"
+    except Exception:
+        return "pris"
+
+
+TOOLS_READY = threading.Event()
+
+
+def detect_at_start():
+    """La page s'affiche tout de suite ; /api/health attend la fin de cette détection (quelques secondes)."""
+    global TOOLS
+    try:
+        TOOLS = detect_tools()
+    finally:
+        TOOLS_READY.set()
+    print("  [ok] outils : " + ", ".join(v["version"].split(" (")[0] for v in TOOLS.values()))
+    missing = [CATALOG[k]["label"] for k, c in CATALOG.items() if not c.get("optionnel") and not _tool_ok(k)]
+    if missing:
+        print("  [--] absents : %s (installés automatiquement quand vous ouvrez la technologie)" % ", ".join(missing))
+
+
 def main():
-    global TOOLS, PORT
+    global TOOLS, PORT, DB_PATH
+    for out in (sys.stdout, sys.stderr):
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
     if "--port" in args:
         PORT = int(args[args.index("--port") + 1])
-    print("RévisionDev - détection des outils...")
-    TOOLS = detect_tools()
-    for k, v in TOOLS.items():
-        print("  [ok] %-7s %s" % (k, v["version"]))
-    missing = [k for k, c in CATALOG.items() if k != "ml" and not _tool_ok(k)]
-    if missing:
-        print("  [--] absents : %s (installables depuis la page « Outils » de la plateforme)" % ", ".join(missing))
-    db()
+    if "--db" in args:
+        DB_PATH = os.path.abspath(args[args.index("--db") + 1])
+    if "--preparer" in args:
+        left = vendor_install()
+        print("Mode hors ligne prêt." if not left else "Il manque encore : " + ", ".join(left))
+        return
+    for _ in range(20):
+        state = _port_state(PORT)
+        if state == "libre":
+            break
+        if state == "revisiondev" and "--port" not in args:
+            print("RévisionDev est déjà lancé : ouverture du navigateur.")
+            if "--no-browser" not in args:
+                webbrowser.open("http://%s:%d/" % (HOST, PORT))
+            return
+        print("Le port %d est occupé, essai du suivant." % PORT)
+        PORT += 1
+    with DB_LOCK:
+        db()
+    backup_daily()
+    if vendor_missing():
+        print("  [..] première utilisation : copie des bibliothèques pour le mode hors ligne…")
+        try:
+            vendor_install(lambda m: print("       " + m))
+        except Exception as e:
+            print("  [!!] copie impossible (%s). Connectez-vous à Internet, puis page « Outils » > « Préparer le hors ligne »." % e)
+    print("  [ok] mode hors ligne : %s" % ("prêt" if not vendor_missing() else "incomplet"))
     print("  [ok] progression enregistrée dans SQLite %s : %s" % (sqlite3.sqlite_version, DB_PATH))
-    server = http.server.ThreadingHTTPServer((HOST, PORT), Handler)
+    server = Server((HOST, PORT), Handler)
+    threading.Thread(target=detect_at_start, daemon=True).start()
     url = "http://%s:%d/" % (HOST, PORT)
     print("\nPlateforme disponible sur %s  (Ctrl+C pour arrêter)\n" % url)
     if "--no-browser" not in args:
