@@ -1134,6 +1134,10 @@ def main():
         if hasattr(out, "reconfigure"):
             out.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
+    connues = {"--port", "--db", "--preparer", "--no-browser"}
+    if "--help" in args or "-h" in args or any(a.startswith("-") and a not in connues for a in args):
+        print(__doc__.strip())        # une option mal tapée ne doit pas démarrer le serveur sur la vraie base
+        return
     if "--port" in args:
         PORT = int(args[args.index("--port") + 1])
     if "--db" in args:
