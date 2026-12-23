@@ -523,7 +523,7 @@ Future<void> rdAdd__(dynamic Function() f) async {
       });
     } else {
       tests.forEach((c) => {
-        body += `  await rdAdd__(() {\n${c.p ? '    ' + c.p.split('\n').join('\n    ') + '\n' : ''}    return ${c.e};\n  });\n`;
+        body += `  await rdAdd__(() ${/\bawait\b/.test((c.p || '') + ' ' + c.e) ? 'async ' : ''}{\n${c.p ? '    ' + c.p.split('\n').join('\n    ') + '\n' : ''}    return ${c.e};\n  });\n`;
       });
     }
     const lines = code.split('\n');

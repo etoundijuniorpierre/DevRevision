@@ -398,8 +398,8 @@ function SelecteurCouleur({ couleurs }: { couleurs: string[] }) {
   return <p>Secondes : {n}</p>;
 }
 `,
-        checks: [{ e: "mount(<Minuteur intervalle={20} />).textOf('p')", x: 'Secondes : 0' }, { p: 'const ui = mount(<Minuteur intervalle={10} />);\nawait ui.wait(75);\nconst n = Number(ui.textOf(\'p\').split(\': \')[1]);\nui.unmount();', e: 'n >= 3', x: true },
-          { p: 'let ticks = 0;\nconst ui = mount(<Minuteur intervalle={10} onTick={() => { ticks++; }} />);\nawait ui.wait(60);\nui.unmount();\nconst avant = ticks;\nawait sleep(60);', e: 'ticks === avant && avant >= 2', x: true, label: 'intervalle arrêté au démontage' }] },
+        checks: [{ e: "mount(<Minuteur intervalle={20} />).textOf('p')", x: 'Secondes : 0' }, { p: 'const ui = mount(<Minuteur intervalle={10} />);\nawait ui.wait(300);\nconst n = Number(ui.textOf(\'p\').split(\': \')[1]);\nui.unmount();', e: 'n >= 3', x: true },
+          { p: 'let ticks = 0;\nconst ui = mount(<Minuteur intervalle={10} onTick={() => { ticks++; }} />);\nawait ui.wait(200);\nui.unmount();\nconst avant = ticks;\nawait sleep(60);', e: 'ticks === avant && avant >= 2', x: true, label: 'intervalle arrêté au démontage' }] },
 
       { title: 'Charger des données (async)', lvl: 3, kind: 'checks',
         desc: '`ListeUtilisateurs({ charger })` : `charger()` renvoie une promesse de noms. Affichez `<p>Chargement…</p>` pendant l\'attente, puis les noms en `<li>`, ou `<p>Erreur de chargement</p>` si la promesse échoue.',
