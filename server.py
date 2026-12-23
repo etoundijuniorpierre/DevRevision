@@ -323,7 +323,7 @@ def docker_running():
 
 TOOLS = {}
 ENV = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1",
-           JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8", DOTNET_CLI_TELEMETRY_OPTOUT="1",
+           JAVA_TOOL_OPTIONS="-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8", DOTNET_CLI_TELEMETRY_OPTOUT="1",
            DOTNET_NOLOGO="1", DOTNET_SKIP_FIRST_TIME_EXPERIENCE="1")
 
 
@@ -648,6 +648,37 @@ def _path_env(bindir):
 
 
 CS_LOCK = threading.Lock()
+JAVA_UTF8 = ["-Dfile.encoding=UTF-8", "-Dstdout.encoding=UTF-8", "-Dstderr.encoding=UTF-8"]
+# Fichier ajouté à chaque programme C# : usings habituels d'un projet .NET, et accents corrects sous Windows.
+CS_COMMUN = """global using System;
+global using System.Collections.Generic;
+global using System.IO;
+global using System.Linq;
+global using System.Net.Http;
+global using System.Threading;
+global using System.Threading.Tasks;
+static class RevisionDevDemarrage
+{
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void Utf8()
+    {
+        try { Console.OutputEncoding = new System.Text.UTF8Encoding(false); Console.InputEncoding = new System.Text.UTF8Encoding(false); } catch { }
+    }
+}
+"""
+_CXX_STD = {}
+
+
+def _cxx_std(cxx, env):
+    """C++20 si le compilateur le connaît (g++ 10 ou plus), sinon C++17."""
+    if cxx not in _CXX_STD:
+        try:
+            v = subprocess.run([cxx, "-dumpversion"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+                               env=env, creationflags=NO_WINDOW).stdout.decode("ascii", "ignore")
+            _CXX_STD[cxx] = "-std=c++20" if int(v.split(".")[0]) >= 10 else "-std=c++17"
+        except (OSError, ValueError, subprocess.SubprocessError):
+            _CXX_STD[cxx] = "-std=c++17"
+    return _CXX_STD[cxx]
 
 
 def run_code(lang, code, stdin_text="", timeout=10, files=None):
@@ -668,12 +699,12 @@ def run_code(lang, code, stdin_text="", timeout=10, files=None):
             cls = m.group(1) if m else "Main"
             f = _write(tmp, cls + ".java", code)
             return _compile_then_run(tmp, [t["javac"], "-encoding", "UTF-8", "-nowarn", "-d", tmp, f],
-                                     [t["java"], "-Dfile.encoding=UTF-8", "-Xss16m", "-cp", tmp, cls], timeout, stdin_text)
+                                     [t["java"], *JAVA_UTF8, "-Xss16m", "-cp", tmp, cls], timeout, stdin_text)
         if lang == "kotlin":
             f = _write(tmp, "main.kt", code)
             env = _java_env(TOOLS)
             return _compile_then_run(tmp, [t["kotlinc"], f, "-nowarn", "-include-runtime", "-d", "main.jar"],
-                                     [TOOLS["java"]["java"], "-Dfile.encoding=UTF-8", "-Xss16m", "-jar", "main.jar"],
+                                     [TOOLS["java"]["java"], *JAVA_UTF8, "-Xss16m", "-jar", "main.jar"],
                                      timeout, stdin_text, env=env, ctimeout=180)
         if lang == "c":
             f = _write(tmp, "main.c", code)
@@ -681,8 +712,9 @@ def run_code(lang, code, stdin_text="", timeout=10, files=None):
                                      [os.path.join(tmp, "prog" + EXE)], timeout, stdin_text, env=_path_env(t["bin"]))
         if lang == "cpp":
             f = _write(tmp, "main.cpp", code)
-            return _compile_then_run(tmp, [t["cxx"], "-std=c++17", "-O0", "-o", "prog" + EXE, f],
-                                     [os.path.join(tmp, "prog" + EXE)], timeout, stdin_text, env=_path_env(t["bin"]))
+            env = _path_env(t["bin"])
+            return _compile_then_run(tmp, [t["cxx"], _cxx_std(t["cxx"], env), "-O0", "-o", "prog" + EXE, f],
+                                     [os.path.join(tmp, "prog" + EXE)], timeout, stdin_text, env=env)
         if lang == "rust":
             f = _write(tmp, "main.rs", code)
             return _compile_then_run(tmp, [t["rustc"], "--edition", "2021", "-C", "debuginfo=0", "-o", "prog" + EXE, f],
@@ -695,9 +727,10 @@ def run_code(lang, code, stdin_text="", timeout=10, files=None):
                                      [os.path.join(tmp, "prog" + EXE)], timeout, stdin_text, env=env, ctimeout=120)
         if lang == "csharp":
             _write(tmp, "Program.cs", code)
+            _write(tmp, "RevisionDevCommun.cs", CS_COMMUN)
             srcs = sorted(n for n in os.listdir(tmp) if n.endswith(".cs"))
             if t.get("csc"):
-                rsp = ["-nologo", "-langversion:latest", "-nullable:disable", "-target:exe", "-out:prog.dll",
+                rsp = ["-nologo", "-langversion:latest", "-nullable:annotations", "-utf8output", "-target:exe", "-out:prog.dll",
                        "-nowarn:CS0168,CS0219,CS8321,CS0162"] + ['-r:"%s"' % r for r in t["refs"]] + srcs
                 _write(tmp, "build.rsp", "\n".join(rsp))
                 _write(tmp, "prog.runtimeconfig.json", json.dumps({"runtimeOptions": {
@@ -705,7 +738,7 @@ def run_code(lang, code, stdin_text="", timeout=10, files=None):
                 return _compile_then_run(tmp, [t["dotnet"], t["csc"], "@build.rsp"], [t["dotnet"], "prog.dll"],
                                          timeout, stdin_text, ctimeout=120)
             _write(tmp, "prog.csproj", '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
-                   '<TargetFramework>net%s.0</TargetFramework><Nullable>disable</Nullable><ImplicitUsings>enable</ImplicitUsings>'
+                   '<TargetFramework>net%s.0</TargetFramework><Nullable>annotations</Nullable><ImplicitUsings>enable</ImplicitUsings>'
                    '</PropertyGroup></Project>' % t["major"])
             with CS_LOCK:
                 return _compile_then_run(tmp, [t["dotnet"], "build", "-nologo", "-v", "q", "-o", "out"],
