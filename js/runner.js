@@ -163,12 +163,14 @@
         const key = 'w' + (++this._id);
         const f = document.createElement('iframe');
         f.setAttribute('sandbox', 'allow-scripts');
-        f.style.cssText = `position:fixed;left:-20000px;top:0;width:${width}px;height:700px;border:0`;
+        // Dans la fenêtre mais invisible : hors de l'écran, le navigateur peut retarder la mise en page et renvoyer des tailles nulles.
+        f.tabIndex = -1; f.setAttribute('aria-hidden', 'true');
+        f.style.cssText = `position:fixed;left:0;top:0;width:${width}px;height:700px;max-width:none;border:0;opacity:0;pointer-events:none;z-index:-1`;
         const boot = `<script>(function(){var T=${JSON.stringify(exprs).replace(/</g, '\\u003c')};document.currentScript.remove();
 var q=function(s){var e=document.querySelector(s);if(!e)throw new Error('élément introuvable : '+s);return e};var qa=function(s){return Array.prototype.slice.call(document.querySelectorAll(s))};
 var css=function(s,p){return getComputedStyle(typeof s==='string'?q(s):s).getPropertyValue(p).trim()};var box=function(s){var r=(typeof s==='string'?q(s):s).getBoundingClientRect();return{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)}};
 var txt=function(s){return q(s).textContent.replace(/\\s+/g,' ').trim()};
-addEventListener('load',async function(){var R=[];for(var i=0;i<T.length;i++){try{var v=await eval('('+T[i]+')');R.push({ok:true,v:v===undefined?null:v})}catch(e){R.push({ok:false,err:e.message})}}parent.postMessage({key:'${key}',R:JSON.parse(JSON.stringify(R))},'*')})})()</scr` + 'ipt>';
+addEventListener('load',async function(){for(var k=0;k<80&&!(innerWidth&&document.documentElement.getBoundingClientRect().width);k++)await new Promise(function(r){setTimeout(r,25)});var R=[];for(var i=0;i<T.length;i++){try{var v=await eval('('+T[i]+')');R.push({ok:true,v:v===undefined?null:v})}catch(e){R.push({ok:false,err:e.message})}}parent.postMessage({key:'${key}',R:JSON.parse(JSON.stringify(R))},'*')})})()</scr` + 'ipt>';
         const m = /^\s*<!doctype[^>]*>/i.exec(code);
         const done = (R) => { clearTimeout(t); removeEventListener('message', on); f.remove(); resolve(R); };
         const on = (ev) => { if (ev.source === f.contentWindow && ev.data && ev.data.key === key) done(ev.data.R); };
