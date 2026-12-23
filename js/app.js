@@ -5,7 +5,7 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   const main = $('#main');
   const LVL = ['', 'facile', 'moyen', 'difficile'];
-  const isCode = (e) => ['fn', 'checks', 'sql', 'io'].includes(e.kind);
+  const isCode = (e) => ['fn', 'checks', 'sql', 'io', 'web'].includes(e.kind);
   const isSim = (e) => ['cmd', 'file', 'inject'].includes(e.kind);
 
   // ======================================================================
@@ -13,7 +13,9 @@
   // ======================================================================
   const KEY = 'revisiondev.v1';
   const KV_KEYS = ['last', 'sandbox', 'lu', 'sql', 'jeu'];
-  const blank = () => ({ ex: {}, last: null, sandbox: {}, lu: {}, sql: null, jeu: {}, days: {} });
+  const MAPS = ['srs', 'notes', 'fav'];        // tables « clé → valeur » synchronisées ligne par ligne
+  const PEND = 'revisiondev.attente';         // modifications pas encore arrivées dans SQLite (serveur arrêté)
+  const blank = () => ({ ex: {}, last: null, sandbox: {}, lu: {}, sql: null, jeu: {}, days: {}, srs: {}, notes: {}, fav: {} });
   const normalize = (p) => {
     const b = blank();
     Object.keys(b).forEach((k) => { if (p[k] == null) p[k] = b[k]; });
@@ -25,19 +27,31 @@
   normalize(P);
 
   const Store = {
-    mode: 'local', dirty: new Set(), sent: {}, timer: null, info: null,
+    mode: 'local', dirty: new Set(), maps: { srs: new Set(), notes: new Set(), fav: new Set() }, hist: [], sent: {}, timer: null, info: null, failed: false,
     async init() {
       if (!Runner.server) return;
       try {
         const r = await fetch('/api/progress', { cache: 'no-store' });
         const srv = await r.json();
         this.info = srv;
+        const mine = P;
+        let wait = null;
+        try { wait = JSON.parse(localStorage.getItem(PEND) || 'null'); } catch (e) { /* ignore */ }
         const hasSrv = Object.keys(srv.ex || {}).length || Object.keys(srv.kv || {}).length;
         if (hasSrv) {
-          P = normalize(Object.assign(blank(), srv.kv || {}, { ex: srv.ex || {}, days: srv.days || {} }));
+          P = normalize(Object.assign(blank(), srv.kv || {}, { ex: srv.ex || {}, days: srv.days || {}, srs: srv.srs || {}, notes: srv.notes || {}, fav: srv.fav || {} }));
           this.markSent();
-        } else if (Object.keys(P.ex).length) {
-          Object.keys(P.ex).forEach((id) => this.dirty.add(id));   // migration : la progression du navigateur part dans SQLite
+          if (wait) {                              // travail fait pendant que le serveur était arrêté : il complète la base
+            (wait.ex || []).forEach((id) => { if (mine.ex[id]) { P.ex[id] = mine.ex[id]; this.dirty.add(id); } });
+            MAPS.forEach((k) => (wait[k] || []).forEach((id) => { if (mine[k][id] != null) { P[k][id] = mine[k][id]; this.maps[k].add(id); } }));
+            (wait.kv || []).forEach((k) => { if (mine[k] != null) P[k] = mine[k]; });
+            (wait.days || []).forEach((d) => { const a = mine.days[d], b = P.days[d]; if (a && (!b || a.xp >= b.xp)) P.days[d] = a; });
+            this.hist = wait.hist || [];
+            normalize(P);
+          }
+        } else {                                   // base neuve : la progression du navigateur part dans SQLite
+          Object.keys(P.ex).forEach((id) => this.dirty.add(id));
+          MAPS.forEach((k) => Object.keys(P[k]).forEach((id) => this.maps[k].add(id)));
         }
         this.mode = 'sqlite';
         this.local();
@@ -48,23 +62,47 @@
       KV_KEYS.forEach((k) => { this.sent[k] = JSON.stringify(P[k]); });
       Object.keys(P.days).forEach((d) => { this.sent['d:' + d] = JSON.stringify(P.days[d]); });
     },
+    mark(map, id) { this.maps[map].add(id); },
+    log(id, ok) { this.hist.push([id, ok ? 1 : 0, Date.now()]); },
     local() { try { localStorage.setItem(KEY, JSON.stringify(P)); } catch (e) { /* quota : la base SQLite reste la référence */ } },
     payload() {
-      const body = { ex: {}, kv: {}, days: {} };
+      const body = { ex: {}, kv: {}, days: {}, srs: {}, notes: {}, fav: {}, hist: this.hist };
       this.dirty.forEach((id) => { if (P.ex[id]) body.ex[id] = P.ex[id]; });
+      MAPS.forEach((k) => this.maps[k].forEach((id) => { body[k][id] = P[k][id]; }));
       KV_KEYS.forEach((k) => { const j = JSON.stringify(P[k]); if (j !== this.sent[k]) { body.kv[k] = P[k]; this.sent[k] = j; } });
       Object.keys(P.days).forEach((d) => { const j = JSON.stringify(P.days[d]); if (j !== this.sent['d:' + d]) { body.days[d] = P.days[d]; this.sent['d:' + d] = j; } });
-      this.dirty.clear();
+      this.dirty.clear(); MAPS.forEach((k) => this.maps[k].clear()); this.hist = [];
       return body;
+    },
+    /** L'envoi a échoué : tout ce qu'il contenait redevient « à envoyer », et survit à la fermeture de la page. */
+    undo(body) {
+      Object.keys(body.ex).forEach((id) => this.dirty.add(id));
+      MAPS.forEach((k) => Object.keys(body[k]).forEach((id) => this.maps[k].add(id)));
+      Object.keys(body.kv).forEach((k) => { delete this.sent[k]; });
+      Object.keys(body.days).forEach((d) => { delete this.sent['d:' + d]; });
+      this.hist = body.hist.concat(this.hist);
+      const wait = { ex: [...this.dirty], kv: Object.keys(body.kv), days: Object.keys(body.days), hist: this.hist };
+      MAPS.forEach((k) => { wait[k] = [...this.maps[k]]; });
+      try { localStorage.setItem(PEND, JSON.stringify(wait)); } catch (e) { /* ignore */ }
     },
     async flush(extra) {
       if (this.mode !== 'sqlite') return;
       clearTimeout(this.timer); this.timer = null;
       const body = Object.assign(this.payload(), extra || {});
-      if (!extra && !Object.keys(body.ex).length && !Object.keys(body.kv).length && !Object.keys(body.days).length) return;
+      if (!extra && !body.hist.length && ['ex', 'kv', 'days', ...MAPS].every((k) => !Object.keys(body[k]).length)) return;
+      const txt = JSON.stringify(body);
       try {
-        await fetch('/api/progress', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json', 'X-RD': '1' }, body: JSON.stringify(body) });
-      } catch (e) { toast('Sauvegarde SQLite impossible (serveur arrêté ?). La progression reste dans le navigateur.'); }
+        // keepalive laisse l'envoi se terminer si l'onglet se ferme, mais le navigateur le limite à 64 Ko
+        const r = await fetch('/api/progress', { method: 'POST', keepalive: txt.length < 60000, headers: { 'Content-Type': 'application/json', 'X-RD': '1' }, body: txt });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        localStorage.removeItem(PEND);
+        if (this.failed) { this.failed = false; toast('Serveur retrouvé : progression enregistrée dans SQLite.'); }
+      } catch (e) {
+        this.undo(body);
+        if (!this.failed) toast('Le serveur ne répond plus. Votre travail est gardé dans le navigateur et sera enregistré au retour du serveur.', 5000);
+        this.failed = true;
+        this.timer = setTimeout(() => this.flush(), 8000);
+      }
     },
     save() {
       this.local();
@@ -75,12 +113,13 @@
       this.local();
       if (this.mode === 'sqlite') {
         Object.keys(P.ex).forEach((id) => this.dirty.add(id));
-        this.sent = {};
+        MAPS.forEach((k) => Object.keys(P[k]).forEach((id) => this.maps[k].add(id)));
+        this.sent = {}; this.hist = [];
         await this.flush({ reset: true });
       }
     },
   };
-  window.addEventListener('beforeunload', () => { if (Store.timer) Store.flush(); });
+  window.addEventListener('pagehide', () => { if (Store.timer) Store.flush(); });
   const save = () => Store.save();
   const st = (id) => { Store.dirty.add(id); return P.ex[id] || (P.ex[id] = { s: 0, f: 0 }); };
   const peek = (id) => P.ex[id] || { s: 0, f: 0 };
@@ -288,9 +327,7 @@
     const xp = Game.total(), L = Game.level(xp), s = Game.streak(), dd = P.days[today()] || { xp: 0 };
     const goal = P.jeu.goal || 50;
     const pct = Math.min(100, Math.round((100 * dd.xp) / goal));
-    $('#player').innerHTML = `<a href="#/profil" title="Niveau ${L.n} — ${esc(L.title)} · ${xp} XP · objectif du jour ${dd.xp}/${goal} XP">
-      <span class="pl-lvl">${L.n}</span><span class="pl-bar"><i style="width:${L.pct}%"></i></span>
-      <span class="pl-streak ${s ? 'on' : ''}">🔥 ${s}</span><span class="pl-goal">${ring(pct, 18, 3)}</span></a>`;
+    $('#player').innerHTML = `<a href="#/profil" title="Niveau ${L.n}, ${esc(L.title)} · ${xp} XP · objectif du jour ${dd.xp}/${goal} XP"><span class="pl-goal">${ring(pct, 30, 3, L.n)}</span><span class="pl-streak ${s ? 'on' : ''}">${ic('flame', 16)}${s}</span></a>`;
   }
   function ring(pct, size, w, label) {
     const r = (size - w) / 2, c = 2 * Math.PI * r;
@@ -321,7 +358,7 @@
   const CM_MODES = { python: 'python', py: 'python', java: 'text/x-java', js: 'javascript', javascript: 'javascript', ts: 'text/typescript',
     typescript: 'text/typescript', tsx: { name: 'jsx', base: { name: 'javascript', typescript: true } }, jsx: 'jsx', dart: 'dart',
     bash: 'shell', sh: 'shell', shell: 'shell', console: 'shell', yaml: 'yaml', yml: 'yaml', sql: 'text/x-sql', pgsql: 'text/x-sql', mysql: 'text/x-sql',
-    json: { name: 'javascript', json: true }, html: 'xml', xml: 'xml', dockerfile: 'dockerfile', c: 'text/x-csrc', cpp: 'text/x-c++src', 'c++': 'text/x-c++src',
+    json: { name: 'javascript', json: true }, html: 'htmlmixed', css: 'text/css', xml: 'xml', dockerfile: 'dockerfile', c: 'text/x-csrc', cpp: 'text/x-c++src', 'c++': 'text/x-c++src',
     csharp: 'text/x-csharp', cs: 'text/x-csharp', kotlin: 'text/x-kotlin', kt: 'text/x-kotlin', go: 'text/x-go', rust: 'rust', rs: 'rust',
     nginx: 'shell', ini: 'shell', toml: 'shell', asm: 'shell', hcl: 'shell', text: null };
   function highlight(code, lang) {
@@ -353,7 +390,7 @@
     const copy = `<button class="small copy-code" title="Copier le code">Copier</button>`;
     if (m) {
       const db = m[1] || 'boutique';
-      return `<div class="code-block runnable" data-db="${db}" data-code="${esc(encodeURIComponent(code))}">${pre}<div class="code-actions">${copy}<button class="small run-sql">▶ Exécuter sur la base « ${esc((window.SQLDB && SQLDB[db] && SQLDB[db].titre) || db)} »</button><a class="small btn open-sql" href="#/sql">Ouvrir dans le bac à sable SQL</a></div><div class="sql-out"></div></div>`;
+      return `<div class="code-block runnable" data-db="${db}" data-code="${esc(encodeURIComponent(code))}">${pre}<div class="code-actions">${copy}<button class="small run-sql">Exécuter sur la base « ${esc((window.SQLDB && SQLDB[db] && SQLDB[db].titre) || db)} »</button><a class="small btn open-sql" href="#/sql">Ouvrir dans le bac à sable SQL</a></div><div class="sql-out"></div></div>`;
     }
     const L = { python: 'Python', java: 'Java', javascript: 'JavaScript', typescript: 'TypeScript', kotlin: 'Kotlin', csharp: 'C#', go: 'Go', rust: 'Rust', c: 'C', cpp: 'C++', dart: 'Dart', bash: 'Bash', sh: 'Shell', sql: 'SQL', yaml: 'YAML', dockerfile: 'Dockerfile', console: 'Terminal' }[lang];
     return `<div class="code-block">${L ? `<span class="code-lang">${L}</span>` : ''}${pre}<div class="code-actions">${copy}</div></div>`;
@@ -382,7 +419,7 @@
         const buf = [];
         while (i < lines.length && (lines[i].startsWith('>' + kind) || (buf.length && /^>( |$)/.test(lines[i]))))
           buf.push(lines[i].startsWith('>' + kind) ? lines[i++].replace(/^>[+!?>*] ?/, '') : lines[i++].replace(/^> ?/, ''));
-        const meta = { '+': ['retenir', '📌 À retenir'], '!': ['piege', '⚠️ Piège fréquent'], '?': ['comprendre', '💡 Pour bien comprendre'], '>': ['avous', '✍️ À vous'], '*': ['pratique', '✅ Bonne pratique'] }[kind];
+        const meta = { '+': ['retenir', 'À retenir'], '!': ['piege', 'Piège fréquent'], '?': ['comprendre', 'Pour bien comprendre'], '>': ['avous', 'À vous'], '*': ['pratique', 'Bonne pratique'] }[kind];
         html.push(`<div class="callout ${meta[0]}"><div class="callout-t">${meta[1]}</div>${md(buf.join('\n'))}</div>`);
         continue;
       }
@@ -459,6 +496,48 @@
   }
 
   // ======================================================================
+  //  Icônes (tracés simples, embarqués : aucune police ni image à télécharger)
+  // ======================================================================
+  const IC = {
+    home: '<path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/>',
+    route: '<circle cx="6" cy="19" r="2"/><circle cx="18" cy="5" r="2"/><path d="M8 19h7a3 3 0 0 0 0-6H9a3 3 0 0 1 0-6h7"/>',
+    grid: '<rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/>',
+    target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r=".6"/>',
+    repeat: '<path d="M4 9a6 6 0 0 1 6-5h7m0 0l-3-2.500M17 4l-3 2.500M20 15a6 6 0 0 1-6 5H7m0 0l3 2.500M7 20l3-2.500"/>',
+    code: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.500 4.500l-3 15"/>',
+    data: '<ellipse cx="12" cy="5.500" rx="7.500" ry="2.500"/><path d="M4.500 5.500v13c0 1.400 3.400 2.500 7.500 2.500s7.500-1.100 7.500-2.500v-13M4.500 12c0 1.400 3.400 2.500 7.500 2.500s7.500-1.100 7.500-2.500"/>',
+    book: '<path d="M5 4.500h9a3 3 0 0 1 3 3V20a2.500 2.500 0 0 0-2.500-2H5zM17 7h2v13h-2"/>',
+    compare: '<path d="M12 3v18M5 7l-2.500 6h5zM19 7l-2.500 6h5zM5 7h14"/>',
+    tool: '<path d="M14.500 6.500a4 4 0 0 1 5-1l-2.500 2.500 1 2 2 .5 1.300-1.700a4 4 0 0 1-5.300 4.200L8 21l-3-3 8-8a4 4 0 0 1 1.500-3.500z"/>',
+    help: '<circle cx="12" cy="12" r="8.500"/><path d="M9.700 9.500a2.400 2.400 0 1 1 3.300 2.300c-.7.300-1 .8-1 1.700M12 16.500v.1"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4.500 20.500c.8-3.700 3.800-5.500 7.500-5.500s6.700 1.800 7.500 5.500"/>',
+    search: '<circle cx="11" cy="11" r="6.500"/><path d="M16 16l4.500 4.500"/>',
+    menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M3 12h2M19 12h2M5.600 5.600L7 7M17 17l1.400 1.400M18.400 5.600L17 7M7 17l-1.400 1.400"/>',
+    moon: '<path d="M20 14.500A8 8 0 0 1 9.500 4a8 8 0 1 0 10.500 10.500z"/>',
+    star: '<path d="M12 4l2.500 5.200 5.700.8-4.100 4 1 5.700L12 17l-5.100 2.700 1-5.700-4.100-4 5.700-.8z"/>',
+    note: '<path d="M5 4h14v11l-5 5H5zM14 20v-5h5M8.500 8.500h7M8.500 12h5"/>',
+    play: '<path d="M8 5l11 7-11 7z"/>', check: '<path d="M5 12.500l4.500 4.500L19 7.500"/>', arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>', flame: '<path d="M12 3c.5 3 4.500 5 4.500 9.500a4.500 4.500 0 0 1-9 0c0-1.800 1-3 1.800-4 .4 1.200 1 1.800 1.700 2C11 8.500 10.500 5.500 12 3z"/>',
+    sprout: '<path d="M12 21v-9M12 12c0-4 2.500-6 7-6 0 4-2.500 6-7 6zM12 14.500c0-3-2-5-6.500-5 0 3.500 2.500 5 6.500 5z"/>',
+    server: '<rect x="4" y="4" width="16" height="6.500" rx="1.500"/><rect x="4" y="13.500" width="16" height="6.500" rx="1.500"/><path d="M7.500 7.200v.1M7.500 16.700v.1M11 7.200h5.500M11 16.700h5.500"/>',
+    layout: '<rect x="3.500" y="4.500" width="17" height="15" rx="2"/><path d="M3.500 9h17M9 9v10.500"/>',
+    phone: '<rect x="7" y="3" width="10" height="18" rx="2.200"/><path d="M11 18h2"/>',
+    chip: '<rect x="7" y="7" width="10" height="10" rx="1.500"/><path d="M10 3.500V7M14 3.500V7M10 17v3.500M14 17v3.500M3.500 10H7M3.500 14H7M17 10h3.500M17 14h3.500"/>',
+    tree: '<circle cx="12" cy="5" r="2.200"/><circle cx="6" cy="18" r="2.200"/><circle cx="18" cy="18" r="2.200"/><path d="M11 7l-4 9M13 7l4 9"/>',
+    globe: '<circle cx="12" cy="12" r="8.500"/><path d="M3.500 12h17M12 3.500c3 3 3 14 0 17M12 3.500c-3 3-3 14 0 17"/>',
+    box: '<path d="M12 3.500l8 4.200v8.600l-8 4.200-8-4.200V7.700zM4 7.700l8 4.300 8-4.300M12 12v8.500"/>',
+    shield: '<path d="M12 3.500l7 2.500v5.500c0 4.500-3 7.500-7 9-4-1.500-7-4.500-7-9V6z"/><path d="M9 12l2.200 2.200L15 10"/>',
+    brain: '<circle cx="5" cy="7" r="1.800"/><circle cx="5" cy="17" r="1.800"/><circle cx="12" cy="5" r="1.800"/><circle cx="12" cy="12" r="1.800"/><circle cx="12" cy="19" r="1.800"/><circle cx="19" cy="12" r="1.800"/><path d="M6.700 7.600l3.700 3.500M6.700 16.400l3.700-3.500M6.700 6.500l3.600-1M6.700 17.500l3.600 1M13.700 5.700l4 4.800M13.800 12h3.400M13.700 18.300l4-4.800"/>',
+    link: '<path d="M10 14a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-5.700-5.700L12 7.200M14 10a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 5.700 5.700l1.300-1.400"/>',
+  };
+  const ic = (n, s) => `<svg class="ic" width="${s || 18}" height="${s || 18}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${IC[n] || ''}</svg>`;
+  const TRACK_IC = { debut: 'sprout', backend: 'server', data: 'data', frontend: 'layout', mobile: 'phone', systemes: 'chip', fonda: 'tree', infra: 'globe', devops: 'box', cyber: 'shield', ia: 'brain', liens: 'link' };
+  const trackIc = (id, s) => `<span class="tk-ic" style="--c:${trackOf(id).color}">${ic(TRACK_IC[id] || 'grid', s || 18)}</span>`;
+  const sig = (t, big) => `<span class="sig${big ? ' big' : ''}" style="--c:${t.couleur}" aria-hidden="true">${esc(t.sigle)}</span>`;
+  const techChip = (t) => `<a class="tchip" href="#/tech/${t.id}">${sig(t)}${esc(t.nom)}</a>`;
+  const plural = (n, w) => `${n.toLocaleString('fr-FR')} ${w}${n > 1 ? 's' : ''}`;
+
+  // ======================================================================
   //  Navigation
   // ======================================================================
   function counts(list) {
@@ -466,48 +545,188 @@
     return { done, total: list.length, pct: list.length ? Math.round((100 * done) / list.length) : 0 };
   }
   const trackOf = (id) => RD.tracks.find((t) => t.id === id) || { title: id, icon: '', color: '#888' };
+  const barre = (pct, cls) => `<div class="bar ${cls || ''}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i style="width:${pct}%"></i></div>`;
+
+  /** Prochaine chose utile dans un module : une leçon non lue, ou le premier exercice non réussi. */
+  function nextIn(m) {
+    const ls = RD.lessonsOf(m.id), lu = P.lu[m.id] || {};
+    const k = ls.findIndex((l) => !lu[l.t]);
+    const e = m.exercises.find((x) => !solved(x.id));
+    const c = counts(m.exercises);
+    const fracLu = ls.length ? (k < 0 ? 1 : ls.filter((l) => lu[l.t]).length / ls.length) : 1;
+    if (k >= 0 && (!e || fracLu <= c.pct / 100 + 0.15)) return { href: `#/m/${m.id}/cours/${k}`, label: ls[k].t, type: 'Leçon' };
+    if (e) return { href: `#/e/${encodeURIComponent(e.id)}`, label: e.title, type: 'Exercice' };
+    return null;
+  }
+  // Une étape de métier est validée avec 70 % des exercices du module, 60 au maximum : les modules de logique en comptent près de 200.
+  const seuil = (m) => Math.min(60, Math.ceil(m.exercises.length * 0.7));
+  const valide = (m) => counts(m.exercises).done >= seuil(m);
+  function etapes(job) {
+    const mods = job.etapes.map((id) => RD.byId[id]).filter(Boolean);
+    const cur = mods.findIndex((m) => !valide(m));
+    return { mods, cur, done: mods.filter(valide).length };
+  }
+
+  let NAV = 'dash';
+  const MENU = [
+    ['Apprendre', [['dash', '#/', 'home', 'Accueil'], ['parcours', '#/parcours', 'route', 'Parcours'], ['technos', '#/technos', 'grid', 'Technologies'], ['metiers', '#/metiers', 'target', 'Métiers']]],
+    ['Pratiquer', [['revision', '#/revision', 'repeat', 'Révision'], ['sandbox', '#/sandbox', 'code', 'Bac à sable'], ['sql', '#/sql', 'data', 'Atelier SQL']]],
+    ['Consulter', [['biblio', '#/biblio', 'book', 'Bibliothèque'], ['comparer', '#/comparer', 'compare', 'Comparer les langages']]],
+  ];
   function renderSidebar(activeMod, activeTrack) {
+    const box = $('#sidebar');
+    const top = box.scrollTop;
     const act = activeTrack || (activeMod && RD.byId[activeMod] ? RD.byId[activeMod].track : null);
-    let h = `<div class="sb-tools"><a href="#/comparer">🔀 Comparer les langages</a><a href="#/biblio">📚 Bibliothèque</a></div>`;
-    for (const t of RD.tracks) {
-      const mods = RD.modules.filter((m) => m.track === t.id);
-      if (!mods.length) continue;
-      const open = t.id === act ? P.jeu.fold[t.id] !== false : P.jeu.fold[t.id] === true;
-      const tc = counts(mods.flatMap((m) => m.exercises));
-      h += `<div class="track ${open ? 'open' : ''}" style="--tc:${t.color}"><div class="t-title" data-fold="${t.id}"><span class="caret">▸</span><span class="t-ic">${t.icon}</span><span class="t-name">${esc(t.title)}</span><span class="cnt">${tc.pct}%</span></div><div class="t-mods">`;
-      for (const m of mods) {
+    const due = Rev.due().length;
+    let h = `<a class="brand" href="#/"><span class="logo">rd</span>RévisionDev</a>`;
+    MENU.forEach(([titre, items]) => {
+      h += `<div class="sb-g"><div class="sb-t">${titre}</div>` + items.map(([k, href, i, lab]) => `<a class="sb-l ${NAV === k ? 'active' : ''}" href="${href}" ${NAV === k ? 'aria-current="page"' : ''}>${ic(i)}<span>${lab}</span>${k === 'revision' && due ? `<b class="sb-n" title="${due} à revoir aujourd'hui">${due}</b>` : ''}</a>`).join('') + '</div>';
+    });
+    if (act) {
+      const t = trackOf(act);
+      h += `<div class="sb-g sb-ctx"><a class="sb-t" href="#/t/${t.id}">${trackIc(t.id, 15)} ${esc(t.title.split(' — ')[0])}</a>`;
+      RD.modules.filter((m) => m.track === act).forEach((m) => {
         const c = counts(m.exercises);
         h += `<a class="mod-link ${m.id === activeMod ? 'active' : ''}" href="#/m/${m.id}"><span>${esc(m.title)}</span><span class="cnt">${c.done}/${c.total}</span></a>`;
-      }
-      h += '</div></div>';
+      });
+      h += '</div>';
     }
-    $('#sidebar').innerHTML = h;
+    h += `<div class="sb-g sb-end">${[['outils', '#/outils', 'tool', 'Outils et hors ligne'], ['profil', '#/profil', 'user', 'Profil et données'], ['aide', '#/aide', 'help', 'Aide']].map(([k, href, i, lab]) => `<a class="sb-l ${NAV === k ? 'active' : ''}" href="${href}">${ic(i)}<span>${lab}</span></a>`).join('')}</div>`;
+    box.innerHTML = h;
+    box.scrollTop = top;
   }
-  $('#sidebar').addEventListener('click', (e) => {
-    const f = e.target.closest('[data-fold]');
-    if (!f) return;
-    const box = f.parentElement;
-    const open = !box.classList.contains('open');
-    box.classList.toggle('open', open);
-    P.jeu.fold[f.dataset.fold] = open; save();
-  });
-  function setNav(name) {
-    document.querySelectorAll('.top nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === name));
+  /** Premier paragraphe d'un texte, coupé à la fin d'une phrase ou d'un mot. */
+  function court(txt, max) {
+    const t = String(txt).split('\n')[0].trim();
+    if (t.length <= max) return t;
+    const c = t.slice(0, max), p = c.lastIndexOf('. ');
+    return p > max * 0.4 ? c.slice(0, p + 1) : c.slice(0, c.lastIndexOf(' ')) + '…';
   }
+
+  function setNav(name) { NAV = name; document.body.classList.remove('menu-open'); }
   function renderEngines() {
     const s = Runner.server;
     const all = ['python', 'java', 'kotlin', 'csharp', 'go', 'rust', 'c', 'cpp', 'dart', 'bash'];
-    const ok = all.filter((l) => Runner.engine(l));
-    $('#engines').innerHTML = `<a class="chip ${s ? 'on' : ''}" href="#/outils" title="${s ? 'Moteurs installés : ' + ok.map((l) => Harness.LANGS[l].label).join(', ') + ' + JS/TS/React/Angular/SQL dans le navigateur' : 'Serveur local non lancé : seuls Python (web), JS/TS et SQL fonctionnent'}">⚙️ ${ok.length + 5}/${all.length + 5} moteurs</a>`;
+    const miss = all.filter((l) => !Runner.engine(l));
+    const el = $('#engines');
+    if (!s) el.innerHTML = '<a class="chip warn" href="#/outils" title="Lancez Lancer.bat pour exécuter tous les langages et enregistrer dans SQLite">Serveur arrêté</a>';
+    else if (miss.length) el.innerHTML = `<a class="chip" href="#/outils" title="Manquants : ${miss.map((l) => Harness.LANGS[l].label).join(', ')}">${miss.length} outil${miss.length > 1 ? 's' : ''} à installer</a>`;
+    else el.innerHTML = '';
   }
-  function applyTheme() { document.documentElement.dataset.theme = P.jeu.theme === 'sombre' ? 'dark' : 'light'; }
+  function applyTheme() {
+    const dark = P.jeu.theme === 'sombre' || (P.jeu.theme === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches);
+    document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    const b = $('#btn-theme');
+    if (b) { b.innerHTML = ic(dark ? 'sun' : 'moon'); b.title = dark ? 'Passer en clair' : 'Passer en sombre'; b.setAttribute('aria-label', b.title); }
+  }
+  function bindShell() {
+    $('#btn-menu').innerHTML = ic('menu', 20);
+    $('#btn-menu').onclick = () => {
+      if (innerWidth <= 960) document.body.classList.toggle('menu-open');
+      else { P.jeu.rail = !P.jeu.rail; document.body.classList.toggle('no-side', P.jeu.rail); save(); }
+    };
+    document.body.classList.toggle('no-side', !!P.jeu.rail);
+    $('#scrim').onclick = () => document.body.classList.remove('menu-open');
+    $('#btn-theme').onclick = () => { P.jeu.theme = document.documentElement.dataset.theme === 'dark' ? 'clair' : 'sombre'; save(); applyTheme(); };
+    $('#btn-search').onclick = () => Palette.open();
+    $('#btn-search .ph').insertAdjacentHTML('beforebegin', ic('search', 16));
+    document.addEventListener('keydown', (e) => {
+      const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || (e.target.closest && e.target.closest('.CodeMirror'));
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); Palette.open(); return; }
+      if (e.key === '/' && !typing) { e.preventDefault(); Palette.open(); return; }
+      if (e.altKey && (e.key === 'n' || e.key === 'p')) {
+        const a = document.querySelector(e.key === 'n' ? '[data-next]' : '[data-prev]');
+        if (a) { e.preventDefault(); location.hash = a.getAttribute('href'); }
+      }
+    });
+  }
 
   // ======================================================================
-  //  Accueil
+  //  Répétition espacée (boîtes de Leitner) : on revoit juste avant d'oublier
+  // ======================================================================
+  const Rev = {
+    JOURS: [0, 1, 3, 7, 16, 35, 90],
+    id: null,             // exercice ouvert en mode révision (réponse masquée, code de départ vide)
+    plus(n) { const d = new Date(); d.setDate(d.getDate() + n); return today(d); },
+    put(id, b) { P.srs[id] = { b, d: this.plus(this.JOURS[b]) }; Store.mark('srs', id); },
+    onSolve(id) { if (!P.srs[id]) this.put(id, 1); },
+    result(id, ok) { const cur = (P.srs[id] || { b: 0 }).b; this.put(id, ok ? Math.min(6, cur + 1) : 1); },
+    due() { const t = today(); return Object.keys(P.srs).filter((id) => RD.ex[id] && P.srs[id].d <= t).sort((a, b) => (P.srs[a].d < P.srs[b].d ? -1 : 1)); },
+  };
+
+  // Notes personnelles et favoris, pour un exercice ou une leçon
+  function noteBox(key) {
+    const v = P.notes[key] || '';
+    return `<details class="notes" ${v ? 'open' : ''}><summary>${ic('note', 16)} Mes notes${v ? '' : ' <span class="muted">(vide)</span>'}</summary><textarea data-note="${esc(key)}" rows="4" placeholder="Ce que je veux retenir, une astuce, une erreur à ne plus faire…">${esc(v)}</textarea></details>`;
+  }
+  const favBtn = (key) => `<button class="fav ${P.fav[key] ? 'on' : ''}" data-fav="${esc(key)}" title="${P.fav[key] ? 'Retirer des favoris' : 'Ajouter aux favoris'}" aria-label="Favori" aria-pressed="${!!P.fav[key]}">${ic('star', 17)}</button>`;
+  document.addEventListener('input', (e) => {
+    const k = e.target.dataset && e.target.dataset.note;
+    if (!k) return;
+    P.notes[k] = e.target.value; Store.mark('notes', k); save();
+  });
+  document.addEventListener('click', (e) => {
+    const f = e.target.closest && e.target.closest('[data-fav]');
+    if (!f) return;
+    e.preventDefault();
+    const k = f.dataset.fav;
+    P.fav[k] = P.fav[k] ? 0 : 1; Store.mark('fav', k); save();
+    f.classList.toggle('on', !!P.fav[k]); f.setAttribute('aria-pressed', !!P.fav[k]);
+    toast(P.fav[k] ? 'Ajouté aux favoris (page Révision)' : 'Retiré des favoris');
+  });
+
+  // ======================================================================
+  //  Installation automatique : ouvrir une technologie prépare la machine
+  // ======================================================================
+  const Setup = {
+    timer: null, asked: new Set(),
+    keysFor(lang) { const t = RD.techs.find((x) => x.bac === lang && x.famille === 'langage') || RD.techs.find((x) => x.bac === lang); return t ? t.outils : (lang === 'bash' ? ['bash'] : []); },
+    /** Bandeau affiché quand un outil manque. Lance l'installation toute seule si le réglage est actif. */
+    banner(lang, keys) {
+      if (!Runner.server || (lang && Runner.engine(lang))) return '';
+      const list = (keys || this.keysFor(lang)).filter(Boolean);
+      if (!list.length) return '';
+      if (P.jeu.auto !== false && !this.asked.has(list.join())) { this.asked.add(list.join()); this.start(list); }
+      return `<div class="setup" id="setup" data-keys="${list.join(',')}"><span class="spin"></span> Vérification des outils nécessaires…</div>`;
+    },
+    async start(keys) {
+      const r = await Runner.api('/api/prepare', { tools: keys });
+      if (r.error) toast(esc(r.error), 6000);
+      this.poll();
+    },
+    async poll() {
+      clearTimeout(this.timer);
+      const el = $('#setup');
+      if (!el) return;
+      let tools;
+      try { tools = await (await fetch('/api/tools', { cache: 'no-store' })).json(); } catch (e) { return; }
+      if (!document.body.contains(el)) return;
+      const keys = el.dataset.keys.split(',');
+      const st0 = keys.map((k) => tools[k]).filter(Boolean);
+      const run = Object.values(tools).find((t) => t.state === 'running');
+      if (st0.every((t) => t.ok)) {
+        await Runner.init(); renderEngines(); toast('Tout est installé : vous pouvez coder.', 3500, 'win');
+        return route();
+      }
+      if (run || st0.some((t) => t.state === 'queued')) {
+        const cur = run || st0[0];
+        el.innerHTML = `<div><span class="spin"></span> <b>Installation automatique : ${esc(cur.label)}</b> <span class="muted">(${esc(cur.size || '')})</span></div><div class="muted setup-log">${esc((cur.log || []).slice(-1)[0] || 'en file d\'attente…')}</div><div class="muted">Vous pouvez lire le cours pendant ce temps. Si Windows demande une autorisation, acceptez-la.</div>`;
+        this.timer = setTimeout(() => this.poll(), 2000);
+        return;
+      }
+      const err = st0.find((t) => t.state === 'error');
+      el.innerHTML = `<b>${err ? 'Installation impossible' : 'Outil manquant'} : ${esc(st0.filter((t) => !t.ok).map((t) => t.label).join(', '))}</b>
+        ${err ? `<div class="muted setup-log">${esc((err.log || []).slice(-1)[0] || '')}</div>` : ''}<div class="row"><button class="primary small" data-setup>${err ? 'Réessayer' : 'Installer maintenant'}</button><a href="#/outils">Voir la page Outils</a></div>`;
+      el.querySelector('[data-setup]').onclick = async () => { for (const k of keys) if (!tools[k].ok) await Runner.api('/api/install', { tool: k }); this.poll(); };
+    },
+  };
+
+  // ======================================================================
+  //  Accueil : la prochaine chose à faire d'abord, le reste ensuite
   // ======================================================================
   function exLink(e, extra) {
     const m = RD.byId[e.module];
-    return `<a class="mini-ex ${solved(e.id) ? 'done' : ''}" href="#/e/${encodeURIComponent(e.id)}"><span class="mx-st">${solved(e.id) ? '✓' : trackOf(m.track).icon}</span><span class="mx-t">${esc(e.title)}<span class="muted"> · ${esc(m.title)}</span></span><span class="lvl l${e.lvl}">${LVL[e.lvl]}</span>${extra || ''}</a>`;
+    return `<a class="mini-ex ${solved(e.id) ? 'done' : ''}" href="#/e/${encodeURIComponent(e.id)}"><span class="mx-st">${solved(e.id) ? ic('check', 16) : trackIc(m.track, 15)}</span><span class="mx-t">${esc(e.title)}<span class="muted"> · ${esc(m.title)}</span></span><span class="lvl l${e.lvl}">${LVL[e.lvl]}</span>${extra || ''}</a>`;
   }
   function viewDashboard() {
     setNav('dash'); renderSidebar();
@@ -517,76 +736,159 @@
     const dd = P.days[today()] || { xp: 0, r: 0 };
     const goal = P.jeu.goal || 50;
     const lastEx = P.last && RD.ex[P.last];
+    const lastMod = lastEx && RD.byId[lastEx.module];
+    const job = RD.metiers.find((j) => j.id === P.jeu.metier);
+    const E = job && etapes(job);
+    const jobMod = E && E.mods[E.cur];
+    const due = Rev.due();
+    const mod = lastMod || jobMod || RD.byId.debuter;
+    const nx = nextIn(mod);
+    const cm = counts(mod.exercises);
     const defi = Game.defi().map((id) => RD.ex[id]).filter(Boolean);
     const defiDone = defi.filter((e) => solved(e.id)).length;
     const badges = P.jeu.badges.map((id) => Game.BADGES.find((b) => b[0] === id)).filter(Boolean);
     let h = `<div class="page dash">
-      <div class="hero">
-        <div class="hero-l"><div class="hero-lvl"><span class="big-lvl">${L.n}</span><div><div class="hero-title">${esc(L.title)}</div>
-          <div class="muted2">${xp} XP · encore ${L.hi - xp} XP pour le niveau ${L.n + 1}</div></div></div>
-          <div class="xpbar"><i style="width:${L.pct}%"></i></div>
-          <div class="hero-btns">${lastEx ? `<a class="btn primary" href="#/e/${encodeURIComponent(lastEx.id)}">▶ Reprendre : ${esc(lastEx.title)}</a>` : `<a class="btn primary" href="#/commencer">▶ Commencer</a>`}
-          <a class="btn ghost" href="#/revision">🎲 Révision</a></div></div>
-        <div class="hero-r">
-          <div class="stat"><div class="stat-n ${streak ? 'fire' : ''}">🔥 ${streak}</div><div class="muted2">jour${streak > 1 ? 's' : ''} d'affilée</div></div>
-          <div class="stat">${ring(Math.round((100 * dd.xp) / goal), 64, 7, `${Math.min(dd.xp, 999)}`)}<div class="muted2">/ ${goal} XP aujourd'hui</div></div>
-          <div class="stat"><div class="stat-n">${c.done}</div><div class="muted2">exercices réussis<br>sur ${c.total}</div></div>
+      <section class="now">
+        <div class="now-main"><div class="now-k">${c.done || Game.lessonsRead() ? 'Reprendre' : 'Commencer'}</div>
+          <h1>${esc(mod.title)}</h1>
+          <div class="row now-p">${barre(cm.pct)}<span class="muted">${cm.done}/${cm.total} exercices</span></div>
+          ${nx ? `<p class="now-n">Ensuite : <span class="muted">${nx.type.toLowerCase()}</span> <b>${esc(nx.label)}</b></p>` : '<p class="now-n">Module terminé. Choisissez la suite dans les parcours.</p>'}
+          <div class="row">${nx ? `<a class="btn primary big" href="${nx.href}">${ic('play', 16)} Continuer</a>` : '<a class="btn primary big" href="#/parcours">Voir les parcours</a>'}
+          ${lastEx && !solved(lastEx.id) && (!nx || !nx.href.endsWith(encodeURIComponent(lastEx.id))) ? `<a class="btn big" href="#/e/${encodeURIComponent(lastEx.id)}">Rouvrir « ${esc(lastEx.title)} »</a>` : ''}
+          ${c.done < 3 ? '<a class="btn big" href="#/commencer">Par où commencer ?</a>' : ''}</div></div>
+        <div class="now-side">
+          <div class="now-goal">${ring(Math.round((100 * dd.xp) / goal), 78, 7, `${Math.min(dd.xp, 999)}`)}<div><b>Objectif du jour</b><div class="muted">${dd.xp >= goal ? 'atteint' : `encore ${goal - dd.xp} XP`} sur ${goal}</div></div></div>
+          <div class="now-facts"><a href="#/profil"><b>${streak}</b> jour${streak > 1 ? 's' : ''} d'affilée</a><a href="#/profil"><b>Niveau ${L.n}</b> ${esc(L.title)}</a><a href="#/parcours"><b>${c.done.toLocaleString('fr-FR')}</b> réussis sur ${c.total.toLocaleString('fr-FR')}</a></div>
         </div>
-      </div>`;
-    if (c.done < 3) {
-      h += `<div class="welcome"><h2>Bienvenue 👋</h2><p>Vous débutez, ou vous ne savez pas par où commencer ? Suivez le guide : un chemin pas à pas, même sans aucune connaissance en informatique.</p>
-        <a class="btn" href="#/commencer">Par où commencer ? →</a></div>`;
-    }
-    if (!Runner.server) {
-      h += `<div class="note"><b>Mode navigateur seul.</b> Python (via Pyodide), JavaScript, TypeScript, React, Angular et SQL fonctionnent. Pour Java, Kotlin, C#, Go, Rust, C, C++ et Dart, lancez la plateforme avec <code>Lancer.bat</code>, puis ouvrez la page <a href="#/outils">Outils</a>. La progression est alors enregistrée dans une base <b>SQLite</b>.</div>`;
-    }
+      </section>`;
+    if (!Runner.server) h += `<div class="note"><b>Serveur arrêté.</b> JavaScript, TypeScript, React, Angular, HTML et SQL fonctionnent. Lancez <code>Lancer.bat</code> pour les autres langages et pour enregistrer votre progression dans SQLite.</div>`;
     h += `<div class="dash-grid">
-      <div class="panel"><div class="panel-h">⚔️ Défi du jour <span class="muted">${defiDone}/3 · +30 XP bonus</span></div>${defi.map((e) => exLink(e)).join('') || '<p class="muted pad">Tout est réussi : bravo !</p>'}</div>
-      <div class="panel"><div class="panel-h">🏅 Badges <span class="muted">${badges.length}/${Game.BADGES.length}</span> <a href="#/profil">Tout voir →</a></div>
-        <div class="badge-row">${badges.slice(-8).reverse().map((b) => `<span class="bdg" title="${esc(b[2] + ' — ' + b[3])}">${b[1]}</span>`).join('') || '<span class="muted">Réussissez un premier exercice pour gagner votre premier badge.</span>'}</div>
-        <div class="panel-h" style="margin-top:10px">📅 Activité <span class="muted">16 dernières semaines</span></div>${heatmap(16)}</div>
-    </div>
-    <h2>Parcours</h2><div class="track-cards">`;
-    for (const t of RD.tracks) {
-      const mods = RD.modules.filter((m) => m.track === t.id);
-      if (!mods.length) continue;
-      const tc = counts(mods.flatMap((m) => m.exercises));
-      const nl = mods.reduce((a, m) => a + RD.lessonsOf(m.id).length, 0);
-      h += `<a class="tcard" href="#/t/${t.id}" style="--tc:${t.color}"><div class="tc-top"><span class="tc-ic">${t.icon}</span>${ring(tc.pct, 46, 5, tc.pct + '%')}</div>
-        <h3>${esc(t.title)}</h3><p>${esc(t.desc)}</p><div class="muted tc-meta">${mods.length} module${mods.length > 1 ? 's' : ''} · ${nl} leçons · ${tc.done}/${tc.total} exercices</div></a>`;
+      <section class="panel"><div class="panel-h">À revoir aujourd'hui <span class="muted">${due.length || 'rien'}</span></div>
+        ${due.length ? due.slice(0, 3).map((id) => exLink(RD.ex[id]).replace('#/e/', '#/r/')).join('') + `<a class="btn" href="#/r/${encodeURIComponent(due[0])}">Lancer la révision (${due.length})</a>` : `<p class="muted">Chaque exercice réussi revient ici après 1, 3, 7, 16, 35 puis 90 jours. C'est ce qui l'ancre dans la mémoire.</p>`}</section>
+      <section class="panel"><div class="panel-h">Défi du jour <span class="muted">${defiDone}/3, 30 XP en bonus</span></div>${defi.map((e) => exLink(e)).join('') || '<p class="muted">Tout est réussi, bravo !</p>'}</section>
+    </div>`;
+    if (job) {
+      h += `<section class="panel job-now"><div class="panel-h">Votre objectif : ${esc(job.nom)} <span class="muted">${E.done}/${E.mods.length} étapes</span><a href="#/metier/${job.id}">Voir le chemin</a></div>
+        <div class="steps-line">${E.mods.map((m, k) => `<a href="#/m/${m.id}" class="${valide(m) ? 'ok' : k === E.cur ? 'cur' : ''}" title="${esc(m.title)}"><i></i><span>${esc(m.title.split(' — ')[0].split(' : ')[0])}</span></a>`).join('')}</div></section>`;
+    } else {
+      h += `<section class="panel job-now"><div class="panel-h">Vous visez un métier ? <a href="#/metiers">Comparer les 8 chemins</a></div><div class="row">${RD.metiers.map((j) => `<a class="btn" href="#/metier/${j.id}">${esc(j.nom)}</a>`).join('')}</div></section>`;
     }
-    h += `</div></div>`;
+    h += `<h2>Technologies</h2>${techGrid(true)}
+      <div class="dash-grid"><section class="panel"><div class="panel-h">Activité <span class="muted">20 dernières semaines</span></div>${heatmap(20)}</section>
+      <section class="panel"><div class="panel-h">Badges <span class="muted">${badges.length}/${Game.BADGES.length}</span><a href="#/profil">Tout voir</a></div><div class="badge-row">${badges.slice(-8).reverse().map((b) => `<span class="bdg" title="${esc(b[2] + ' : ' + b[3])}">${b[1]}</span>`).join('') || '<span class="muted">Le premier arrive avec votre premier exercice réussi.</span>'}</div></section></div></div>`;
     main.innerHTML = h;
+  }
+
+  // ======================================================================
+  //  Technologies : le point d'entrée par langage ou outil, à travers tous les parcours
+  // ======================================================================
+  function techGrid(compact) {
+    return RD.familles.map(([id, nom, sous]) => {
+      const list = RD.techs.filter((t) => t.famille === id);
+      return `<div class="fam"><div class="fam-h"><h3>${nom}</h3>${compact ? '' : `<span class="muted">${sous}</span>`}</div><div class="tech-grid ${compact ? 'compact' : ''}">${list.map((t) => {
+        const c = counts(RD.liens.exercicesDe(t));
+        return `<a class="tech" href="#/tech/${t.id}" style="--c:${t.couleur}">${sig(t)}<span class="tech-b"><b>${esc(t.nom)}</b>${compact ? '' : `<span class="muted">${esc(t.quoi)}</span>`}<span class="tech-m">${barre(c.pct)}<span class="muted">${compact ? `${c.pct} %` : `${c.done}/${c.total}`}</span></span></span></a>`;
+      }).join('')}</div></div>`;
+    }).join('');
+  }
+  function viewTechs() {
+    setNav('technos'); renderSidebar();
+    main.innerHTML = `<div class="page"><h1>Technologies</h1><p class="lead">Entrez par un langage ou un outil : sa page rassemble ses cours, ses exercices, ses prérequis et tous les parcours où il sert. Chacune compte au moins 100 exercices.</p>${techGrid(false)}</div>`;
+  }
+  function modStep(m, k, opt) {
+    const c = counts(m.exercises), ls = RD.lessonsOf(m.id), lu = P.lu[m.id] || {};
+    const nLu = ls.filter((l) => lu[l.t]).length;
+    const nx = nextIn(m);
+    const ok = valide(m);
+    const o = opt || {};
+    return `<li class="mstep ${ok ? 'ok' : ''} ${o.cur ? 'cur' : ''}"><span class="ms-n">${ok ? ic('check', 15) : k + 1}</span><div class="ms-b"><div class="ms-h"><a href="#/m/${m.id}"><b>${esc(m.title)}</b></a>${o.track ? `<a class="muted ms-t" href="#/t/${m.track}">${esc(trackOf(m.track).title.split(' — ')[0])}</a>` : ''}</div>
+      ${m.intro && o.intro !== false ? `<div class="muted ms-i">${inline(court(m.intro, 200))}</div>` : ''}
+      <div class="ms-p">${barre(c.pct)}<span class="muted">${nLu}/${plural(ls.length, 'leçon')} · ${c.done}/${plural(c.total, 'exercice')}</span></div></div>
+      <div class="ms-a">${nx ? `<a class="btn ${o.cur ? 'primary' : ''}" href="${nx.href}">${c.done || nLu ? 'Continuer' : 'Commencer'}</a>` : '<span class="tag ok">Terminé</span>'}</div></li>`;
+  }
+  function viewTech(id) {
+    const t = RD.techById[id];
+    if (!t) return viewNotFound();
+    setNav('technos'); renderSidebar();
+    const mods = RD.liens.modulesDe(t);
+    const c = counts(RD.liens.exercicesDe(t));
+    const nl = mods.reduce((a, m) => a + RD.lessonsOf(m.id).length, 0);
+    const aussi = RD.liens.aussiUtilise(t);
+    const cur = mods.findIndex((m) => !valide(m));
+    const nx = cur >= 0 && nextIn(mods[cur]);
+    const lien = (ids) => ids.map((x) => RD.techById[x]).filter(Boolean).map(techChip).join('');
+    const fiches = t.fiches.map((f) => RD.biblio.find((b) => b.id === f)).filter(Boolean);
+    const need = t.outils.filter(Boolean);
+    const langMiss = t.bac && t.famille === 'langage' && !Runner.engine(t.bac);
+    const optionnel = ['docker', 'kubernetes'].includes(t.id);
+    main.innerHTML = `<div class="page"><div class="crumbs"><a href="#/technos">Technologies</a><span>›</span><span>${esc((RD.familles.find((f) => f[0] === t.famille) || [])[1])}</span></div>
+      <header class="tech-head" style="--c:${t.couleur}">${sig(t, true)}<div><h1>${esc(t.nom)}</h1><p class="lead">${esc(t.quoi)}</p><p class="muted">À quoi ça sert : ${esc(t.pour)}</p>
+        <div class="row">${nx ? `<a class="btn primary big" href="${nx.href}">${ic('play', 16)} ${c.done ? 'Continuer' : 'Commencer'}</a>` : ''}${t.bac ? `<a class="btn big" href="#/sandbox/${t.bac}">${ic('code', 16)} Bac à sable</a>` : t.id === 'sql' ? `<a class="btn big" href="#/sql">${ic('data', 16)} Atelier SQL</a>` : ''}<span class="muted">${plural(nl, 'leçon')} · ${c.done}/${plural(c.total, 'exercice')}</span></div></div></header>
+      ${langMiss || (need.length && !optionnel) ? Setup.banner(langMiss ? t.bac : null, need) : ''}
+      <div class="tech-cols"><div>
+        <h2>Le chemin</h2><ol class="msteps">${mods.map((m, k) => modStep(m, k, { cur: k === cur, track: true })).join('')}</ol>
+        ${aussi.length ? `<h2>${esc(t.nom)} sert aussi ici</h2><p class="muted">Ces modules d'autres parcours se pratiquent avec ${esc(t.nom)} : de quoi l'utiliser sur de vrais sujets.</p><ul class="use">${aussi.map((m) => `<li>${trackIc(m.track, 15)}<a href="#/m/${m.id}">${esc(m.title)}</a><span class="muted">${plural(m.exercises.length, 'exercice')}</span></li>`).join('')}</ul>` : ''}
+      </div><aside class="tech-side">
+        ${t.prerequis.length ? `<h3>À connaître avant</h3><div class="chips">${lien(t.prerequis)}</div>` : '<h3>À connaître avant</h3><p class="muted">Rien : vous pouvez commencer ici.</p>'}
+        ${t.ensuite.length ? `<h3>Ensuite</h3><div class="chips">${lien(t.ensuite)}</div>` : ''}
+        <h3>Dans les parcours</h3><ul class="plain">${RD.liens.parcoursDe(t).map((k) => `<li><a href="#/t/${k.id}">${trackIc(k.id, 15)} ${esc(k.title.split(' — ')[0])}</a></li>`).join('')}</ul>
+        ${RD.liens.metiersDe(t).length ? `<h3>Pour ces métiers</h3><ul class="plain">${RD.liens.metiersDe(t).map((j) => `<li><a href="#/metier/${j.id}">${esc(j.nom)}</a></li>`).join('')}</ul>` : ''}
+        ${fiches.length ? `<h3>Fiches à garder sous la main</h3><ul class="plain">${fiches.map((b) => `<li><a href="#/biblio/${b.id}">${ic('book', 15)} ${esc(b.titre)}</a></li>`).join('')}</ul>` : ''}
+        <h3>Sur cette machine</h3><p class="muted">${need.length ? (langMiss ? 'Installation nécessaire.' : optionnel ? 'Terminal simulé : rien d\'obligatoire. Vous pouvez installer le vrai outil depuis la page <a href="#/outils">Outils</a>.' : `Prêt${t.bac && Runner.server && Runner.server.tools[(Harness.LANGS[t.bac] || {}).run] ? ' : ' + esc(Runner.server.tools[Harness.LANGS[t.bac].run].split(' (')[0]) : ''}.`) : 'Rien à installer.'}</p>
+      </aside></div></div>`;
+    Setup.poll();
+  }
+
+  // ======================================================================
+  //  Métiers
+  // ======================================================================
+  function viewJobs() {
+    setNav('metiers'); renderSidebar();
+    main.innerHTML = `<div class="page"><h1>Métiers</h1><p class="lead">Un chemin ordonné à travers les parcours, du premier cours à l'autonomie. Choisissez-en un : il apparaîtra sur l'accueil.</p>
+      <div class="jobs">${RD.metiers.map((j) => { const E = etapes(j); return `<a class="job ${P.jeu.metier === j.id ? 'on' : ''}" href="#/metier/${j.id}"><h3>${esc(j.nom)}</h3><p class="muted">${esc(j.resume)}</p><div class="row">${barre(Math.round((100 * E.done) / E.mods.length))}<span class="muted">${E.done}/${E.mods.length} étapes</span></div>${P.jeu.metier === j.id ? '<span class="tag ok">Votre objectif</span>' : ''}</a>`; }).join('')}</div></div>`;
+  }
+  function viewJob(id) {
+    const j = RD.metiers.find((x) => x.id === id);
+    if (!j) return viewNotFound();
+    setNav('metiers'); renderSidebar();
+    const E = etapes(j);
+    const techs = [];
+    E.mods.forEach((m) => RD.liens.techsDuModule(m.id).slice(0, 1).forEach((t) => { if (!techs.includes(t)) techs.push(t); }));
+    main.innerHTML = `<div class="page"><div class="crumbs"><a href="#/metiers">Métiers</a></div><h1>${esc(j.nom)}</h1><p class="lead">${esc(j.resume)}</p>
+      <div class="chips">${techs.map(techChip).join('')}</div>${j.variantes ? `<p class="muted">${esc(j.variantes)}</p>` : ''}
+      <div class="row job-act"><button class="${P.jeu.metier === id ? '' : 'primary'}" id="job-pick">${P.jeu.metier === id ? 'Ne plus suivre ce chemin' : 'En faire mon objectif'}</button><span class="muted">Une étape est validée à 70 % des exercices du module, 60 au maximum.</span></div>
+      <ol class="msteps">${E.mods.map((m, k) => modStep(m, k, { cur: k === E.cur, track: true, intro: false })).join('')}</ol></div>`;
+    $('#job-pick').onclick = () => { P.jeu.metier = P.jeu.metier === id ? null : id; save(); toast(P.jeu.metier ? 'Objectif enregistré : il est sur votre accueil.' : 'Objectif retiré.'); viewJob(id); };
   }
 
   // ======================================================================
   //  Parcours
   // ======================================================================
+  function viewTracks() {
+    setNav('parcours'); renderSidebar();
+    main.innerHTML = `<div class="page"><h1>Parcours</h1><p class="lead">Douze thèmes, du premier programme à l'entraînement d'un modèle. Pour partir d'un langage précis, passez par <a href="#/technos">Technologies</a>.</p>
+      <div class="tracks">${RD.tracks.map((t) => {
+        const mods = RD.modules.filter((m) => m.track === t.id);
+        const c = counts(mods.flatMap((m) => m.exercises));
+        const nl = mods.reduce((a, m) => a + RD.lessonsOf(m.id).length, 0);
+        return `<article class="trk"><a class="trk-l" href="#/t/${t.id}">${trackIc(t.id, 24)}<div><h3>${esc(t.title)}</h3><p class="muted">${esc(t.desc)}</p></div></a>
+          <div class="trk-r"><div class="chips">${RD.liens.techsDuParcours(t.id).slice(0, 7).map(techChip).join('')}</div><div class="row">${barre(c.pct)}<span class="muted">${plural(mods.length, 'module')} · ${plural(nl, 'leçon')} · ${c.done}/${plural(c.total, 'exercice')}</span></div></div></article>`;
+      }).join('')}</div></div>`;
+  }
   function viewTrack(id) {
     const t = RD.tracks.find((x) => x.id === id);
     if (!t) return viewNotFound();
-    setNav('dash'); renderSidebar(null, id);
+    setNav('parcours'); renderSidebar(null, id);
     const mods = RD.modules.filter((m) => m.track === id);
     const tc = counts(mods.flatMap((m) => m.exercises));
-    let h = `<div class="page"><div class="crumbs"><a href="#/">Accueil</a><span>›</span><span>Parcours</span></div>
-      <div class="track-head" style="--tc:${t.color}"><span class="tc-ic big">${t.icon}</span><div><h1>${esc(t.title)}</h1><p class="muted">${esc(t.desc)}</p>
-      <div class="row"><div class="bar" style="width:260px"><i style="width:${tc.pct}%"></i></div><span class="muted">${tc.done}/${tc.total} exercices</span></div></div></div>
-      <div class="mod-cards">`;
-    mods.forEach((m, k) => {
-      const c = counts(m.exercises);
-      const ls = RD.lessonsOf(m.id);
-      const lu = (P.lu && P.lu[m.id]) || {};
-      const nLu = ls.filter((l) => lu[l.t]).length;
-      const kinds = {};
-      m.exercises.forEach((e) => { const g = isCode(e) ? 'code' : isSim(e) ? 'simulation' : 'QCM'; kinds[g] = (kinds[g] || 0) + 1; });
-      h += `<div class="mcard"><div class="mc-n">${k + 1}</div><div class="mc-b"><h3><a href="#/m/${m.id}">${esc(m.title)}</a> ${m.lang && Harness.LANGS[m.lang] ? `<span class="tag">${esc(Harness.LANGS[m.lang].label)}</span>` : ''}</h3>
-        ${m.intro ? `<div class="muted mc-intro">${inline(String(m.intro).split('\n')[0].slice(0, 240))}</div>` : ''}
-        <div class="mc-bars"><span>📖 ${nLu}/${ls.length} leçons</span><div class="bar"><i style="width:${ls.length ? Math.round((100 * nLu) / ls.length) : 0}%"></i></div>
-        <span>✍️ ${c.done}/${c.total} exercices</span><div class="bar"><i style="width:${c.pct}%"></i></div></div>
-        <div class="muted" style="font-size:12px">${Object.entries(kinds).map(([k2, v]) => `${v} ${k2}`).join(' · ')}</div>
-        <div class="row" style="margin-top:8px">${ls.length ? `<a class="btn" href="#/m/${m.id}/cours">📖 Cours</a>` : ''}<a class="btn primary" href="#/m/${m.id}/ex">✍️ Exercices</a></div></div></div>`;
-    });
-    main.innerHTML = h + '</div></div>';
+    const cur = mods.findIndex((m) => !valide(m));
+    const compl = (RD.complements[id] || []).map((x) => RD.byId[x]).filter(Boolean);
+    main.innerHTML = `<div class="page"><div class="crumbs"><a href="#/parcours">Parcours</a></div>
+      <header class="tech-head" style="--c:${t.color}">${trackIc(id, 30).replace('tk-ic', 'tk-ic big')}<div><h1>${esc(t.title)}</h1><p class="lead">${esc(t.desc)}</p>
+      <div class="row now-p">${barre(tc.pct)}<span class="muted">${tc.done}/${plural(tc.total, 'exercice')}</span></div></div></header>
+      <h2>Technologies de ce parcours</h2><div class="chips">${RD.liens.techsDuParcours(id).map(techChip).join('')}</div>
+      <h2>Modules</h2><ol class="msteps">${mods.map((m, k) => modStep(m, k, { cur: k === cur })).join('')}</ol>
+      ${compl.length ? `<h2>À suivre en parallèle</h2><p class="muted">Des modules d'autres parcours qui complètent celui-ci.</p><ul class="use">${compl.map((m) => `<li>${trackIc(m.track, 15)}<a href="#/m/${m.id}">${esc(m.title)}</a><span class="muted">${esc(trackOf(m.track).title.split(' — ')[0])}</span></li>`).join('')}</ul>` : ''}</div>`;
   }
 
   // ======================================================================
@@ -595,13 +897,13 @@
   function exRow(e, i) {
     const p = peek(e.id);
     const sym = p.s >= 2 ? '✓' : p.s === 1 ? '•' : '';
-    const kindTag = { qcm: '<span class="tag">QCM</span>', text: '<span class="tag">réponse</span>', cmd: '<span class="tag sim">terminal</span>', file: '<span class="tag sim">fichier</span>', inject: '<span class="tag red">labo</span>', io: '<span class="tag">programme</span>' }[e.kind] || '';
+    const kindTag = { qcm: '<span class="tag">QCM</span>', text: '<span class="tag">réponse</span>', cmd: '<span class="tag sim">terminal</span>', file: '<span class="tag sim">fichier</span>', web: '<span class="tag">page</span>', inject: '<span class="tag red">labo</span>', io: '<span class="tag">programme</span>' }[e.kind] || '';
     return `<a class="ex-row" href="#/e/${encodeURIComponent(e.id)}"><span class="st s${p.s}" title="${['À faire', 'Commencé', 'Réussi', 'Réussi avec la solution'][p.s]}">${sym}</span><span class="num">${i + 1}</span><span class="ttl">${esc(e.title)} ${kindTag}</span>${p.f ? `<span class="fails">${p.f} échec${p.f > 1 ? 's' : ''}</span>` : ''}<span class="xp">+${Game.xpOf(e, 2)}</span><span class="lvl l${e.lvl}">${LVL[e.lvl]}</span></a>`;
   }
   function viewModule(id, tab, num) {
     const m = RD.byId[id];
     if (!m) return viewNotFound();
-    setNav(''); renderSidebar(id);
+    setNav('parcours'); renderSidebar(id);
     const lessons = RD.lessonsOf(id);
     const hasC = lessons.length > 0;
     tab = tab || (hasC && !m.exercises.some((e) => peek(e.id).s) ? 'cours' : 'ex');
@@ -609,13 +911,12 @@
     const lu = (P.lu[id] = P.lu[id] || {});
     const nLu = lessons.filter((l) => lu[l.t]).length;
     const t = trackOf(m.track);
-    let h = `<div class="page wide"><div class="crumbs"><a href="#/t/${t.id}">${t.icon} ${esc(t.title)}</a></div>
-      <h1>${esc(m.title)}</h1>${m.intro && tab !== 'cours' ? `<div>${md(m.intro)}</div>` : ''}
-      <div class="row"><div class="bar" style="width:220px"><i style="width:${c.pct}%"></i></div><span class="muted">${c.done}/${c.total} exercices réussis</span>
-      ${hasC ? `<span class="muted">· ${nLu}/${lessons.length} leçons lues</span>` : ''}
-      ${m.lang && Harness.LANGS[m.lang] ? `<span class="tag">${esc(Harness.LANGS[m.lang].label)}</span>` : ''}
-      ${m.lang && Harness.LANGS[m.lang] && !Runner.engine(m.lang) ? `<a class="tag red" href="#/outils">moteur à installer</a>` : ''}</div>
-      <div class="tabs">${hasC ? `<a href="#/m/${id}/cours" class="${tab === 'cours' ? 'active' : ''}">📖 Cours (${lessons.length} leçon${lessons.length > 1 ? 's' : ''})</a>` : ''}<a href="#/m/${id}/ex" class="${tab === 'ex' ? 'active' : ''}">✍️ Exercices (${m.exercises.length})</a></div>`;
+    const eng = m.lang && Harness.LANGS[m.lang] ? m.lang : null;
+    let h = `<div class="page wide"><div class="crumbs"><a href="#/t/${t.id}">${trackIc(t.id, 15)} ${esc(t.title.split(' — ')[0])}</a><span>›</span>${RD.liens.techsDuModule(id).map(techChip).join('')}</div>
+      <h1>${esc(m.title)}</h1>${m.intro && tab !== 'cours' ? `<div class="lead">${md(m.intro)}</div>` : ''}
+      <div class="row now-p">${barre(c.pct)}<span class="muted">${c.done}/${plural(c.total, 'exercice')}${hasC ? ` · ${nLu}/${plural(lessons.length, 'leçon')}` : ''}</span></div>
+      ${eng ? Setup.banner(eng) : ''}
+      <div class="tabs">${hasC ? `<a href="#/m/${id}/cours" class="${tab === 'cours' ? 'active' : ''}">Cours <span class="muted">${lessons.length}</span></a>` : ''}<a href="#/m/${id}/ex" class="${tab === 'ex' ? 'active' : ''}">Exercices <span class="muted">${m.exercises.length}</span></a></div>`;
     const isCours = tab === 'cours' && hasC;
     if (isCours) {
       const k = Math.min(Math.max(Number(num) || 0, 0), lessons.length - 1);
@@ -631,11 +932,12 @@
       const body = md(L.md);
       const subs = [...body.matchAll(/<h3 id="([^"]+)">(.*?)<\/h3>/g)].map((mm) => `<a href="javascript:void(0)" data-anchor="${mm[1]}">${mm[2]}</a>`).join('');
       h += `<div class="lesson-wrap"><nav class="lesson-toc"><div class="t">Sommaire</div>${toc}</nav>
-        <article class="cours lesson"><div class="lesson-num">Leçon ${k + 1} / ${lessons.length}${L.notion ? ` · <a href="#/comparer/${L.notion}">🔀 voir cette notion dans les autres langages</a>` : ''}</div><h2 class="lesson-title">${esc(L.t)}</h2>
+        <article class="cours lesson"><div class="lesson-num">Leçon ${k + 1} / ${lessons.length}${L.notion ? ` · <a href="#/comparer/${L.notion}">voir cette notion dans les autres langages</a>` : ''}${favBtn(`cours:${id}:${L.t}`)}</div><h2 class="lesson-title">${esc(L.t)}</h2>
         ${k === 0 && m.intro ? `<div class="lead">${md(m.intro)}</div>` : ''}
         ${subs ? `<div class="mini-toc"><b>Dans cette leçon :</b> ${subs}</div>` : ''}
         ${body}
         ${L.notion ? practiceLinks(m, L.notion) : ''}
+        ${noteBox(`cours:${id}:${L.t}`)}
         <div class="lesson-nav">${k > 0 ? `<a class="btn" href="#/m/${id}/cours/${k - 1}">← ${esc(lessons[k - 1].t)}</a>` : '<span></span>'}
         ${k < lessons.length - 1 ? `<a class="btn primary" href="#/m/${id}/cours/${k + 1}">Leçon suivante : ${esc(lessons[k + 1].t)} →</a>` : `<a class="btn primary" href="#/m/${id}/ex">Passer aux exercices →</a>`}</div></article></div>`;
     } else {
@@ -646,6 +948,7 @@
     h += '</div>';
     main.innerHTML = h;
     main.querySelectorAll('[data-anchor]').forEach((a) => { a.onclick = () => { const tt = document.getElementById(a.dataset.anchor); if (tt) tt.scrollIntoView({ behavior: 'smooth' }); }; });
+    Setup.poll();
     if (!isCours) {
       const draw = () => {
         const lv = $('#f-lvl').value, sv = $('#f-st').value, q = $('#f-q').value.toLowerCase();
@@ -674,7 +977,7 @@
     const cats = (n && n.cats) || [];
     const list = m.exercises.filter((e) => cats.includes(e.cat)).slice(0, 6);
     if (!list.length) return '';
-    return `<div class="practice"><div class="panel-h">✍️ S'entraîner sur cette notion</div>${list.map((e) => exLink(e)).join('')}</div>`;
+    return `<div class="practice"><div class="panel-h">S'entraîner sur cette notion</div>${list.map((e) => exLink(e)).join('')}</div>`;
   }
 
   // ======================================================================
@@ -691,6 +994,7 @@
   function callText(ex, lang, t) {
     if (ex.kind === 'fn') return `${Harness.fnName(ex, lang)}(${t[0].map((a) => fmtVal(a, lang)).join(', ')})`;
     if (ex.kind === 'io') return t[0];
+    if (ex.kind === 'web') return t.label || t.e;
     return t.label || (t.p ? t.p.replace(/\n/g, ' ') + ' → ' : '') + t.e;
   }
   function neighbors(ex) {
@@ -709,14 +1013,14 @@
     const nb = neighbors(ex);
     const p = peek(ex.id);
     const status = p.s >= 2 ? `<span class="tag ok">Réussi${p.s === 3 ? ' (solution vue)' : ''}</span>` : `<span class="xp">+${Game.xpOf(ex, 2)} XP</span>`;
-    return `<div class="crumbs"><a href="#/t/${m.track}">${trackOf(m.track).icon}</a><a href="#/m/${m.id}/ex">${esc(m.title)}</a><span>›</span><span>${nb.idx + 1} / ${nb.n}</span>${langSwitch(ex)}</div>
-      <h1>${esc(ex.title)}</h1><div class="meta"><span class="lvl l${ex.lvl}">${LVL[ex.lvl]}</span>
+    return `<div class="crumbs"><a href="#/t/${m.track}" title="${esc(trackOf(m.track).title)}">${trackIc(m.track, 15)}</a><a href="#/m/${m.id}/ex">${esc(m.title)}</a><span>›</span><span>${nb.idx + 1} / ${nb.n}</span>${langSwitch(ex)}</div>
+      <div class="ex-title"><h1>${esc(ex.title)}</h1>${favBtn(ex.id)}</div>${Rev.id === ex.id ? '<div class="note">Mode révision : refaites l\'exercice de mémoire. Votre ancienne réponse est cachée.</div>' : ''}<div class="meta"><span class="lvl l${ex.lvl}">${LVL[ex.lvl]}</span>
       ${ex.lang && Harness.LANGS[ex.lang] ? `<span class="tag">${esc(Harness.LANGS[ex.lang].label)}</span>` : ''}${status}</div>`;
   }
   function exNav(ex) {
     const nb = neighbors(ex);
-    return `<div class="ex-nav">${nb.prev ? `<a class="btn" href="#/e/${encodeURIComponent(nb.prev.id)}">← Précédent</a>` : '<span></span>'}
-      ${nb.next ? `<a class="btn ${solved(ex.id) ? 'primary' : ''}" href="#/e/${encodeURIComponent(nb.next.id)}">Suivant →</a>` : `<a class="btn" href="#/m/${ex.module}/ex">Retour à la liste</a>`}</div>`;
+    return `${noteBox(ex.id)}<div class="ex-nav">${nb.prev ? `<a class="btn" data-prev title="Alt+P" href="#/e/${encodeURIComponent(nb.prev.id)}">Précédent</a>` : '<span></span>'}
+      ${nb.next ? `<a class="btn ${solved(ex.id) ? 'primary' : ''}" data-next title="Alt+N" href="#/e/${encodeURIComponent(nb.next.id)}">Suivant</a>` : `<a class="btn" href="#/m/${ex.module}/ex">Retour à la liste</a>`}</div>`;
   }
   function hintsHtml(ex) {
     const hints = [].concat(ex.hint || []);
@@ -746,11 +1050,18 @@
     return `<div class="box" id="sol-box"><div class="hd">🔓 Solution <button class="small" id="btn-sol">Afficher</button></div><div class="bd" id="sol-body"><span class="muted">${solved(ex.id) ? 'Vous avez réussi : comparez avec la solution proposée.' : 'Débloquée après ' + UNLOCK + ' échecs. Lisez-la, comprenez-la, puis réécrivez-la vous-même sans regarder (vous gagnerez la moitié des XP).'}</span></div></div>`;
   }
 
-  function viewExercise(id) {
+  /** Fin d'une révision : date du prochain passage et exercice suivant à revoir. */
+  function revNext(ex) {
+    const d = new Date(P.srs[ex.id].d + 'T12:00:00').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long' });
+    const next = Rev.due().find((x) => x !== ex.id);
+    return `<div class="rev-next">Prochain passage : ${esc(d)}. ${next ? `<a class="btn primary" href="#/r/${encodeURIComponent(next)}">Révision suivante</a>` : '<a class="btn" href="#/revision">Révision terminée pour aujourd\'hui</a>'}</div>`;
+  }
+  function viewExercise(id, rev) {
     const ex = RD.ex[id];
     if (!ex) return viewNotFound();
-    P.last = id; save();
-    setNav(''); renderSidebar(ex.module);
+    Rev.id = rev ? id : null;
+    if (!rev) { P.last = id; save(); }
+    setNav(rev ? 'revision' : 'parcours'); renderSidebar(ex.module);
     if (ex.kind === 'qcm' || ex.kind === 'text') return viewQuiz(ex);
     if (isSim(ex)) return viewSim(ex);
     const lang = ex.lang;
@@ -760,31 +1071,39 @@
     const total = Harness.pick(ex, 'all').length;
     const isSql = ex.kind === 'sql';
     const isIo = ex.kind === 'io';
-    const exTable = isSql ? '' : isIo
+    const isWeb = ex.kind === 'web';
+    const exTable = isSql ? '' : isWeb ? `<ul class="todo">${examples.map((t) => `<li>${inline(t.label)}</li>`).join('')}</ul>` : isIo
       ? `<table class="examples"><tr><th>Entrée (stdin)</th><th>Sortie attendue</th></tr>${examples.map((t) => `<tr><td><pre>${esc(t[0])}</pre></td><td><pre>${esc(t[1])}</pre></td></tr>`).join('')}</table>`
       : `<table class="examples"><tr><th>${ex.kind === 'fn' ? 'Appel' : 'Vérification'}</th><th>Attendu</th></tr>` +
         examples.map((t) => `<tr><td>${esc(callText(ex, lang, t))}</td><td>${esc(fmtVal(ex.kind === 'fn' ? t[1] : t.x, lang))}</td></tr>`).join('') + '</table>';
     const left = `${exHeader(ex)}<div class="desc">${md(ex.desc)}</div>
       ${ex.kind === 'fn' ? `<p class="muted" style="font-size:13px">Signature : <code>${esc(Harness.header(ex, lang).replace(/^public static /, ''))}</code>${lang === 'java' ? ' (méthode statique de la classe <code>Solution</code>)' : lang === 'csharp' ? ' (dans la classe <code>Solution</code>)' : lang === 'c' && /\[\]/.test(ex.sig) ? '. En C, un tableau est passé avec sa taille ; un tableau renvoyé indique sa taille dans <code>*return_size</code>.' : ''}</p>` : ''}
       ${isSql ? schemaBox(ex.db || 'boutique') + `<div class="muted" style="font-size:13px;margin:6px 0">Votre requête est vérifiée sur la base de l'énoncé, puis sur une version enrichie de nouvelles lignes (test caché) : elle doit fonctionner quelles que soient les données.${ex.ordered ? ' <b>L\'ordre des lignes compte.</b>' : ' L\'ordre des lignes n\'a pas d\'importance.'}</div>` : ''}
-      ${isSql ? '' : `<div class="box"><div class="hd">Exemples (${examples.length} visibles sur ${total} tests)</div><div class="bd">`}${exTable}${ex.unordered ? '<div class="muted" style="font-size:12px">L\'ordre des éléments du résultat n\'a pas d\'importance.</div>' : ''}${isSql ? '' : '</div></div>'}
+      ${isSql ? '' : `<div class="box"><div class="hd">${isWeb ? 'Ce qui sera vérifié dans la page' : `Exemples (${examples.length} visibles sur ${total} tests)`}</div><div class="bd">`}${exTable}${ex.unordered ? '<div class="muted" style="font-size:12px">L\'ordre des éléments du résultat n\'a pas d\'importance.</div>' : ''}${isSql ? '' : '</div></div>'}
       ${hintsHtml(ex)}${solutionBox(ex)}${exNav(ex)}`;
     const engine = Runner.engine(lang);
-    const engLabel = engine === 'server' ? 'exécution locale' : engine === 'browser' ? 'exécution navigateur' : '<a href="#/outils" style="color:#ffb4b4">moteur à installer →</a>';
-    main.innerHTML = `<div class="ex-wrap"><div class="ex-left">${left}</div><div class="ex-right">
+    const engLabel = isWeb ? 'affichage en direct' : engine === 'server' ? 'exécution locale' : engine === 'browser' ? 'exécution navigateur' : '<a href="#/outils" style="color:#ffb4b4">moteur à installer →</a>';
+    main.innerHTML = `<div class="ex-wrap ${isWeb ? 'is-web' : ''}"><div class="ex-left">${Setup.banner(lang)}${left}</div><div class="ex-right">
       <div class="toolbar"><span style="color:#fff;font-weight:600">${esc(L.label)}</span><span class="hint">${engLabel}</span><span class="sp"></span>
         <button class="small" id="btn-reset" title="Revenir au code de départ">Réinitialiser</button>
-        <button id="btn-run" title="Ctrl+Entrée">▶ ${isSql ? 'Exécuter' : 'Tester (exemples)'}</button>
-        <button class="primary" id="btn-submit" title="Ctrl+Maj+Entrée">✔ Soumettre</button></div>
-      <div class="editor-host" id="ed"></div>
+        <button id="btn-run" title="Ctrl+Entrée">${isSql ? 'Exécuter' : isWeb ? 'Vérifier' : 'Tester'}</button>
+        <button class="primary" id="btn-submit" title="Ctrl+Maj+Entrée">Soumettre</button></div>
+      ${isWeb ? '<div class="web-split"><div class="editor-host" id="ed"></div><iframe id="prev" class="web-prev" sandbox="allow-scripts" title="Aperçu de votre page"></iframe></div>' : '<div class="editor-host" id="ed"></div>'}
       <div class="console" id="console"><div class="muted"><b>Tester</b> lance les exemples visibles (ne compte pas). <b>Soumettre</b> lance tous les tests, y compris cachés : un échec compte pour débloquer la solution.<br>
       Raccourcis : <span class="kbd">Ctrl</span>+<span class="kbd">Entrée</span> tester, <span class="kbd">Ctrl</span>+<span class="kbd">Maj</span>+<span class="kbd">Entrée</span> soumettre.</div></div></div></div>`;
     const startCode = Harness.starter(ex, lang);
-    let saveT = null;
-    const ed = makeEditor($('#ed'), p.c != null ? p.c : startCode, lang, {
+    let saveT = null, prevT = null;
+    const show = () => { const f = $('#prev'); if (f) f.srcdoc = ed.get(); };
+    const ed = makeEditor($('#ed'), p.c != null && !rev ? p.c : startCode, lang, {
       run: () => go('examples'), submit: () => go('all'),
-      change: () => { clearTimeout(saveT); saveT = setTimeout(() => { const s = st(ex.id); s.c = ed.get(); save(); }, 500); },
+      change: () => {
+        if (isWeb) { clearTimeout(prevT); prevT = setTimeout(show, 350); }
+        if (rev) return;
+        clearTimeout(saveT); saveT = setTimeout(() => { const s = st(ex.id); s.c = ed.get(); save(); }, 500);
+      },
     });
+    show();
+    Setup.poll();
     $('#btn-reset').onclick = () => { if (confirm('Remplacer votre code par le code de départ ?')) { ed.set(startCode); } };
     $('#btn-run').onclick = () => go('examples');
     $('#btn-submit').onclick = () => go('all');
@@ -795,9 +1114,9 @@
       if (busy) return;
       busy = true;
       const code = ed.get();
-      const s = st(ex.id); s.c = code; save();
+      if (!rev) { st(ex.id).c = code; save(); }
       const con = $('#console');
-      const slow = ['kotlin', 'csharp', 'rust'].includes(lang) ? ' (compilation : quelques secondes)' : engine === 'browser' && lang !== 'javascript' ? ' (le premier lancement télécharge le compilateur, patientez)' : '';
+      const slow = ['kotlin', 'csharp', 'rust'].includes(lang) ? ' (compilation : quelques secondes)' : engine === 'browser' && lang !== 'javascript' ? ' (le premier lancement charge le compilateur : une à deux secondes)' : '';
       con.innerHTML = `<div class="verdict info"><span class="spin"></span>${which === 'all' ? 'Soumission' : 'Test'} en cours…<span style="font-weight:400">${slow}</span></div>`;
       $('#btn-run').disabled = $('#btn-submit').disabled = true;
       let res;
@@ -836,11 +1155,18 @@
   // enregistre une soumission : réussite (XP, badges) ou échec (compteur)
   function record(ex, ok, key) {
     const s = st(ex.id);
+    Store.log(ex.id, ok);
     Game.onAttempt();
+    if (Rev.id === ex.id) {                      // révision : ni XP d'exercice ni échec, seulement la date du prochain passage
+      Rev.result(ex.id, ok);
+      if (ok) { Game.day().xp += 3; Rev.id = null; }
+      save(); renderPlayer();
+      return { rev: true, first: false };
+    }
     if (ok) {
       const first = s.s < 2;
       s.s = s.v ? 3 : 2;
-      if (first) { s.t = Date.now(); Game.onSolve(ex); } else save();
+      if (first) { s.t = Date.now(); Rev.onSolve(ex.id); Game.onSolve(ex); } else save();
       return { first };
     }
     let counted = false;
@@ -864,11 +1190,15 @@
     const tests = Harness.pick(ex, which);
     const nVisible = Harness.pick(ex, 'examples').length;
     if (res.missing) {
-      h += `<div class="verdict info">Moteur non disponible</div><pre class="err">${esc(res.stderr)}</pre>${Runner.server ? '<a class="btn primary" href="#/outils">Ouvrir la page Outils pour l\'installer</a>' : ''}`;
+      h += `<div class="verdict info">Ce langage n'est pas encore installé</div><pre class="err">${esc(res.stderr)}</pre>${Runner.server ? '<a class="btn primary" href="#/outils">Ouvrir la page Outils pour l\'installer</a>' : ''}`;
       con.innerHTML = h;
       return;
     }
-    if (which === 'all') {
+    if (which === 'all' && Rev.id === ex.id) {
+      record(ex, !!all);
+      h += all ? `<div class="verdict ok">Révision réussie : ${passed}/${g.length} tests.</div>${revNext(ex)}` : `<div class="verdict ko">${g ? `${passed}/${g.length} tests réussis` : 'Le programme ne va pas au bout'}. <span style="font-weight:400">Cet exercice reviendra demain. Vous pouvez réessayer tout de suite.</span></div>`;
+      renderSidebar(ex.module);
+    } else if (which === 'all') {
       const s = st(ex.id);
       if (all) {
         const r = record(ex, true);
@@ -882,6 +1212,7 @@
         const before = s.h;
         const hc = hash(norm(code));
         let counted = false;
+        Store.log(ex.id, false);
         Game.onAttempt();
         if (before !== hc) { s.f = (s.f || 0) + 1; s.h = hc; counted = true; }
         if (s.s < 2) s.s = 1;
@@ -896,6 +1227,11 @@
       }
     } else {
       h += g ? `<div class="verdict ${all ? 'ok' : 'ko'}">${all ? '✔' : '✘'} Exemples : ${passed}/${g.length} réussis.${all ? ' <span style="font-weight:400">Soumettez pour lancer les tests cachés.</span>' : ''}</div>` : '';
+    }
+    if (g && ex.kind === 'web') {
+      h += `<div class="checklist">${g.map((r, i) => `<div class="${r.pass ? 'pass' : 'fail'}">${r.pass ? '✔' : '✘'} ${inline(tests[i].label)}${r.pass ? '' : `<div class="muted">${r.err ? esc(r.err) : `Attendu : <code>${esc(fmtVal(r.exp))}</code>, obtenu : <code>${esc(fmtVal(r.got))}</code>`}</div>`}</div>`).join('')}</div>`;
+      con.innerHTML = h;
+      return;
     }
     if (g && ex.kind === 'sql') {
       g.forEach((r, i) => {
@@ -934,7 +1270,7 @@
   //  Exercices simulés : terminal, fichier de configuration, laboratoire de sécurité
   // ======================================================================
   function viewSim(ex) {
-    const p = peek(ex.id);
+    const p = Rev.id === ex.id ? { s: 0, f: 0 } : peek(ex.id);
     let work = '';
     if (ex.kind === 'cmd') {
       work = `<div class="term"><div class="term-h"><span></span><span></span><span></span><b>${esc(ex.shell || 'terminal')}</b></div>
@@ -956,7 +1292,7 @@
     bindSolution(ex);
     let ed = null;
     if (ex.kind === 'file') {
-      ed = makeEditor($('#ed'), p.c != null ? p.c : ex.starter || '', ex.fmt || 'text', { run: () => check(), submit: () => check(), change: () => { st(ex.id).c = ed.get(); save(); } });
+      ed = makeEditor($('#ed'), p.c != null ? p.c : ex.starter || '', ex.fmt || 'text', { run: () => check(), submit: () => check(), change: () => { if (Rev.id !== ex.id) { st(ex.id).c = ed.get(); save(); } } });
     }
     const input = () => {
       if (ex.kind === 'cmd') return $('#ans').value;
@@ -971,7 +1307,7 @@
     async function check() {
       const val = input();
       if (!val.trim() || val === '{}') { $('#q-msg').textContent = 'Saisissez une réponse.'; return; }
-      st(ex.id).c = val; save();
+      if (Rev.id !== ex.id) { st(ex.id).c = val; save(); }
       $('#q-msg').innerHTML = '<span class="spin"></span>';
       const r = await Sim.test(ex, val);
       const ok = r.grades.every((x) => x.pass);
@@ -985,7 +1321,7 @@
       }
       const rec = record(ex, ok, ok ? null : val.replace(/\s+/g, ' ').trim());
       const s = peek(ex.id);
-      $('#q-msg').innerHTML = ok ? `<span class="okc">✔ Correct !${rec.first ? ` +${Game.xpOf(ex, s.s)} XP` : ''}</span>` : `<span class="koc">✘ Pas encore.</span> <span class="muted">${rec.counted ? `Échec n°${s.f}.` : 'Réponse déjà essayée : non comptée.'} ${s.f < UNLOCK ? `Solution dans ${UNLOCK - s.f} échec(s).` : ''}</span>`;
+      $('#q-msg').innerHTML = rec.rev ? (ok ? `<span class="okc">✔ Correct !</span> ${revNext(ex)}` : '<span class="koc">✘ Pas encore.</span> <span class="muted">Il reviendra demain ; vous pouvez réessayer.</span>') : ok ? `<span class="okc">✔ Correct !${rec.first ? ` +${Game.xpOf(ex, s.s)} XP` : ''}</span>` : `<span class="koc">✘ Pas encore.</span> <span class="muted">${rec.counted ? `Échec n°${s.f}.` : 'Réponse déjà essayée : non comptée.'} ${s.f < UNLOCK ? `Solution dans ${UNLOCK - s.f} échec(s).` : ''}</span>`;
       $('#q-res').innerHTML = out + (ok && ex.explain ? `<div class="box"><div class="hd">Explication</div><div class="bd">${md(ex.explain)}</div></div>` : '');
       const box = $('#sol-box'); if (box) { box.outerHTML = solutionBox(ex); bindSolution(ex); }
       renderSidebar(ex.module);
@@ -997,7 +1333,8 @@
   //  QCM et réponses courtes
   // ======================================================================
   function viewQuiz(ex) {
-    const p = peek(ex.id);
+    const rev = Rev.id === ex.id;
+    const p = rev ? { s: 0, f: 0 } : peek(ex.id);
     const multi = Array.isArray(ex.ans) && ex.kind === 'qcm';
     let body = `${exHeader(ex)}<div class="desc">${md(ex.q || ex.desc)}</div>`;
     if (ex.code) body += codeBlock(ex.code, ex.codeLang || ex.lang || 'js');
@@ -1016,7 +1353,7 @@
     main.innerHTML = `<div class="qcm-page">${body}</div>`;
     bindHints(ex);
     const expl = () => { $('#q-explain').innerHTML = `<div class="box"><div class="hd">Explication</div><div class="bd">${ex.kind === 'text' ? `<p>Réponse attendue : <code>${esc([].concat(ex.ans)[0])}</code></p>` : ''}${md(ex.explain || '')}</div></div>`; };
-    if (solved(ex.id)) {
+    if (solved(ex.id) && !rev) {
       if (ex.kind === 'qcm') [].concat(ex.ans).forEach((i) => { const o = $(`.opt[data-i="${i}"]`); o.classList.add('good'); o.querySelector('input').checked = true; });
       else $('#ans').value = p.c || [].concat(ex.ans)[0];
       expl();
@@ -1043,15 +1380,15 @@
         const loose = (x) => n(x).replace(/²/g, '^2').replace(/³/g, '^3').replace(/×/g, '*').replace(/[\s,;]+/g, '');
         ok = [].concat(ex.ans).some((a) => n(a) === n(raw) || loose(a) === loose(raw));
         key = n(raw);
-        st(ex.id).c = raw;
+        if (!rev) st(ex.id).c = raw;
       }
       const rec = record(ex, ok, ok ? null : key);
       const s = peek(ex.id);
       if (ok) {
-        $('#q-msg').innerHTML = `<span class="okc">✔ Correct !${rec.first ? ` +${Game.xpOf(ex, s.s)} XP` : ''}</span>`;
+        $('#q-msg').innerHTML = rec.rev ? `<span class="okc">✔ Correct !</span> ${revNext(ex)}` : `<span class="okc">✔ Correct !${rec.first ? ` +${Game.xpOf(ex, s.s)} XP` : ''}</span>`;
         expl();
       } else {
-        $('#q-msg').innerHTML = `<span class="koc">✘ Ce n'est pas ça.</span> <span class="muted">(${s.f} échec${s.f > 1 ? 's' : ''})</span>`;
+        $('#q-msg').innerHTML = `<span class="koc">✘ Ce n'est pas ça.</span> <span class="muted">${rec.rev ? 'Il reviendra demain ; vous pouvez réessayer.' : `(${s.f} échec${s.f > 1 ? 's' : ''})`}</span>`;
         if (ex.kind === 'text') { const box = $('#sol-box'); if (box) { box.outerHTML = solutionBoxText(ex); bindTextSol(); } }
       }
       renderSidebar(ex.module);
@@ -1076,17 +1413,23 @@
     const opts = RD.tracks.map((t) => `<option value="${t.id}">${t.icon} ${esc(t.title)}</option>`).join('');
     const mods = RD.modules.map((m) => `<option value="m:${m.id}">— ${esc(m.title)}</option>`).join('');
     const weak = Object.values(RD.ex).filter((e) => peek(e.id).f > 0 && !solved(e.id)).sort((a, b) => peek(b.id).f - peek(a.id).f);
-    // répétition espacée : exercices réussis il y a longtemps
-    const old = Object.values(RD.ex).filter((e) => solved(e.id) && peek(e.id).t && Date.now() - peek(e.id).t > 7 * 864e5).sort((a, b) => peek(a.id).t - peek(b.id).t);
-    main.innerHTML = `<div class="page"><h1>🎲 Révision</h1>
-      <p>Tirez un exercice au hasard pour réviser sans suivre l'ordre du cours, ou reprenez ceux qui vous ont résisté.</p>
-      <div class="row"><select id="r-scope"><option value="">Tous les parcours</option>${opts}${mods}</select>
-        <select id="r-mode"><option value="todo">Non réussis</option><option value="all">Tous</option><option value="code">Code uniquement</option><option value="quiz">QCM uniquement</option><option value="sim">Simulations (terminal, fichiers, labos)</option></select>
-        <button class="primary" id="r-go">🎲 Exercice au hasard</button></div>
-      <h2>À retravailler <span class="muted" style="font-size:14px;font-weight:400">(échecs, non réussis)</span></h2>
-      <div class="ex-list">${weak.length ? weak.slice(0, 40).map((e) => exRow(e, RD.byId[e.module].exercises.indexOf(e))).join('') : '<p class="pad muted">Rien pour l\'instant.</p>'}</div>
-      <h2>À revoir <span class="muted" style="font-size:14px;font-weight:400">(réussis il y a plus d'une semaine : refaites-les pour ancrer la mémoire)</span></h2>
-      <div class="ex-list">${old.length ? old.slice(0, 20).map((e) => exRow(e, RD.byId[e.module].exercises.indexOf(e))).join('') : '<p class="pad muted">Rien pour l\'instant.</p>'}</div></div>`;
+    const due = Rev.due();
+    const boites = [1, 2, 3, 4, 5, 6].map((b) => Object.keys(P.srs).filter((id) => RD.ex[id] && P.srs[id].b === b).length);
+    const favs = Object.keys(P.fav).filter((k) => P.fav[k]);
+    const notes = Object.keys(P.notes).filter((k) => (P.notes[k] || '').trim());
+    const cible = (k) => { if (RD.ex[k]) return [`#/e/${encodeURIComponent(k)}`, RD.ex[k].title, RD.byId[RD.ex[k].module].title]; const [, m, ...t] = k.split(':'); const tt = t.join(':'); return RD.byId[m] ? [`#/m/${m}/cours/${Math.max(0, RD.lessonsOf(m).findIndex((l) => l.t === tt))}`, tt, RD.byId[m].title] : null; };
+    const ligne = (k, extra) => { const c = cible(k); return c ? `<a class="ex-row" href="${c[0]}"><span class="ttl">${esc(c[1])} <span class="muted">${esc(c[2])}</span>${extra || ''}</span></a>` : ''; };
+    main.innerHTML = `<div class="page"><h1>Révision</h1>
+      <section class="panel"><div class="row"><div><h2 class="flush">${due.length ? `${plural(due.length, 'exercice')} à revoir aujourd'hui` : 'Rien à revoir aujourd\'hui'}</h2><p class="muted flush">Un exercice réussi revient après 1, 3, 7, 16, 35 puis 90 jours. Raté, il repart au début.</p></div><span class="sp"></span>${due.length ? `<a class="btn primary big" href="#/r/${encodeURIComponent(due[0])}">Lancer la révision</a>` : ''}</div>
+      <div class="boxes">${boites.map((n, i) => `<div title="Boîte ${i + 1} : revient après ${Rev.JOURS[i + 1]} jour(s)"><b>${n}</b><span class="muted">${Rev.JOURS[i + 1]} j</span></div>`).join('')}</div>
+      ${due.length ? `<div class="ex-list">${due.slice(0, 12).map((id) => exRow(RD.ex[id], RD.byId[RD.ex[id].module].exercises.indexOf(RD.ex[id])).replace('#/e/', '#/r/')).join('')}</div>` : ''}</section>
+      <h2>Au hasard</h2><div class="row"><select id="r-scope" aria-label="Parcours ou module"><option value="">Tous les parcours</option>${opts}${mods}</select>
+        <select id="r-mode" aria-label="Type d'exercice"><option value="todo">Non réussis</option><option value="all">Tous</option><option value="code">Code uniquement</option><option value="quiz">QCM uniquement</option><option value="sim">Simulations (terminal, fichiers, labos)</option></select>
+        <button class="primary" id="r-go">Tirer un exercice</button></div>
+      <h2>Ceux qui vous résistent</h2>
+      <div class="ex-list">${weak.length ? weak.slice(0, 40).map((e) => exRow(e, RD.byId[e.module].exercises.indexOf(e))).join('') : '<p class="pad muted">Aucun échec en attente.</p>'}</div>
+      <div class="dash-grid"><section><h2>Favoris</h2><div class="ex-list">${favs.map((k) => ligne(k)).join('') || '<p class="pad muted">Cliquez sur l\'étoile d\'un exercice ou d\'une leçon pour le retrouver ici.</p>'}</div></section>
+      <section><h2>Mes notes</h2><div class="ex-list">${notes.map((k) => ligne(k, `<div class="note-p">${esc(P.notes[k].slice(0, 160))}</div>`)).join('') || '<p class="pad muted">Les notes écrites sous un exercice ou une leçon s\'affichent ici.</p>'}</div></section></div></div>`;
     $('#r-go').onclick = () => {
       const scope = $('#r-scope').value, mode = $('#r-mode').value;
       let list = Object.values(RD.ex);
@@ -1121,18 +1464,20 @@
     dart: `// Bac à sable Dart\nint carre(int x) => x * x;\n\nvoid main() {\n  for (var i = 1; i <= 5; i++) {\n    print('${D}i ${D}{carre(i)}');\n  }\n  final notes = [12, 15, 9, 18];\n  print('moyenne ${D}{notes.reduce((a, b) => a + b) / notes.length}');\n}\n`,
     bash: `#!/bin/bash\n# Bac à sable Bash (Git Bash)\nnom="monde"\necho "Bonjour ${D}nom"\nfor i in 1 2 3; do\n  echo "tour ${D}i"\ndone\nread ligne && echo "lu : ${D}ligne"\n`,
   };
-  function viewSandbox() {
+  SANDBOX.html = `<!doctype html>\n<html lang="fr">\n<head>\n  <meta charset="utf-8">\n  <title>Ma page</title>\n  <style>\n    body { font-family: system-ui; margin: 2rem; }\n    .carte { padding: 1rem; border: 1px solid #ccc; border-radius: 12px; max-width: 20rem; }\n  </style>\n</head>\n<body>\n  <div class="carte">\n    <h1>Bonjour</h1>\n    <p>Modifiez cette page, puis cliquez sur Exécuter.</p>\n  </div>\n</body>\n</html>\n`;
+  function viewSandbox(want) {
     setNav('sandbox'); renderSidebar();
-    let lang = SANDBOX[P.sandbox.lang] ? P.sandbox.lang : 'python';
-    main.innerHTML = `<div class="sandbox-wrap"><div class="toolbar">
+    let lang = SANDBOX[want] ? want : SANDBOX[P.sandbox.lang] ? P.sandbox.lang : 'python';
+    main.innerHTML = `<div class="sandbox-wrap"><div id="sb-setup"></div><div class="toolbar">
       <select id="sb-lang">${Object.keys(SANDBOX).map((k) => `<option value="${k}" ${k === lang ? 'selected' : ''}>${Harness.LANGS[k].label}${Runner.engine(k) ? '' : ' (à installer)'}</option>`).join('')}</select>
       <span class="hint" id="sb-eng"></span><span class="sp"></span>
       <input class="stdin" id="sb-in" placeholder="entrée standard (stdin)">
-      <button class="small" id="sb-reset">Exemple</button><button class="primary" id="sb-run" title="Ctrl+Entrée">▶ Exécuter</button></div>
+      <button class="small" id="sb-reset">Exemple</button><button class="primary" id="sb-run" title="Ctrl+Entrée">Exécuter</button></div>
       <div class="editor-host" id="ed"></div><div class="console" id="console"><span class="muted">Écrivez du code puis <b>Exécuter</b> (Ctrl+Entrée). Votre code est conservé par langage.</span></div></div>`;
     let ed;
     const mk = () => {
       $('#ed').innerHTML = '';
+      $('#sb-setup').innerHTML = Setup.banner(lang); Setup.poll();
       const eng = Runner.engine(lang);
       $('#sb-eng').innerHTML = eng === 'server' ? 'exécution locale' : eng === 'browser' ? 'exécution navigateur' : '<a href="#/outils" style="color:#ffb4b4">moteur à installer →</a>';
       let t = null;
@@ -1142,6 +1487,7 @@
     };
     async function run() {
       const con = $('#console');
+      if (lang === 'html') { con.innerHTML = '<iframe class="web-prev in-console" sandbox="allow-scripts" title="Aperçu"></iframe>'; con.firstChild.srcdoc = ed.get(); return; }
       con.innerHTML = '<div class="verdict info"><span class="spin"></span>Exécution…</div>';
       const r = await Runner.run(lang, ed.get(), { stdin: $('#sb-in').value.replace(/\\n/g, '\n') + '\n', timeout: 20 });
       let h = '';
@@ -1174,7 +1520,7 @@
     });
     const blocks = [];
     body = body.replace(/@@code (\w+)@@/g, (m, nom) => { blocks.push(nom); return `<div data-cmp="${nom}"></div>`; });
-    main.innerHTML = `<div class="page wide"><h1>🔀 Comparer les langages</h1>
+    main.innerHTML = `<div class="page wide"><h1>Comparer les langages</h1>
       <p class="muted">Chaque notion est expliquée une fois, avec le même exemple écrit dans ${langs.length} langages. Comparez pour voir ce qui est universel (la logique) et ce qui change (la syntaxe).</p>
       <div class="lesson-wrap"><nav class="lesson-toc"><div class="t">Notions</div>${nav}</nav>
       <article class="cours lesson"><div class="row cmp-tools"><label><input type="checkbox" id="cmp-side" ${side ? 'checked' : ''}> Afficher tous les langages côte à côte</label></div>
@@ -1206,29 +1552,38 @@
   async function viewTools() {
     setNav('outils'); renderSidebar();
     clearTimeout(toolsPoll);
+    const ici = () => location.hash === '#/outils';   // l'utilisateur a pu changer de page pendant le chargement
     if (!Runner.server) {
-      main.innerHTML = `<div class="page"><h1>⚙️ Outils et moteurs d'exécution</h1><div class="cours">${md(`
+      main.innerHTML = `<div class="page"><h1>Outils et hors ligne</h1><div class="cours">${md(`
 La plateforme fonctionne ici **sans le serveur local** : Python (Pyodide), JavaScript, TypeScript, React, Angular et SQL s'exécutent dans le navigateur.
 
 Pour Java, Kotlin, C#, Go, Rust, C, C++, Dart, Bash, et pour enregistrer la progression dans **SQLite**, lancez la plateforme avec **Lancer.bat** (ou \`python server.py\`). Revenez ensuite sur cette page : chaque outil manquant s'installe en un clic.`)}</div></div>`;
       return;
     }
-    main.innerHTML = `<div class="page"><h1>⚙️ Outils et moteurs d'exécution</h1><p class="muted">Chargement…</p></div>`;
+    main.innerHTML = `<div class="page"><h1>Outils et hors ligne</h1><p class="muted">Chargement…</p></div>`;
     let tools;
-    try { tools = await (await fetch('/api/tools', { cache: 'no-store' })).json(); } catch (e) { main.innerHTML = '<div class="page"><pre class="err">Serveur injoignable.</pre></div>'; return; }
-    const running = Object.values(tools).some((t) => t.state === 'running');
-    const order = ['java', 'kotlin', 'dotnet', 'go', 'rust', 'gcc', 'dart', 'bash', 'node', 'ml', 'docker'];
-    const why = { java: 'Java et Kotlin', kotlin: 'Kotlin (Android, backend)', dotnet: 'C# / .NET', go: 'Go (cloud, outils DevOps)', rust: 'Rust (systèmes, sécurité mémoire)', gcc: 'C et C++ (systèmes, embarqué)', dart: 'Dart / Flutter', bash: 'scripts Bash', node: 'Node.js (outillage JavaScript)', ml: 'exercices d\'IA avec NumPy, pandas, scikit-learn', docker: 'conteneurs réels (les exercices Docker sont simulés : facultatif)' };
-    main.innerHTML = `<div class="page"><h1>⚙️ Outils et moteurs d'exécution</h1>
-      <p>Les exercices s'exécutent <b>sur votre ordinateur</b>. Si un langage manque, cliquez sur <b>Installer</b> : la plateforme utilise <b>winget</b> (le gestionnaire d'applications de Windows), <b>pip</b> pour les bibliothèques Python, ou télécharge l'outil officiel. Windows peut vous demander une autorisation (fenêtre « Contrôle de compte d'utilisateur ») : acceptez-la.</p>
-      <div class="note">💾 <b>Vos données :</b> la progression est enregistrée dans une base <b>SQLite ${esc((Store.info && Store.info.sqlite) || '')}</b> : <code>${esc((Store.info && Store.info.db) || 'progression.db')}</code>. Vous pouvez l'interroger en SQL dans le <a href="#/sql">bac à sable SQL</a> (base « Ma progression »).</div>
-      <div class="row" style="margin:10px 0"><button id="redetect">🔄 Détecter à nouveau</button>${running ? '<span class="muted"><span class="spin"></span> installation en cours… (la page se met à jour toute seule)</span>' : ''}</div>
+    try { tools = await (await fetch('/api/tools', { cache: 'no-store' })).json(); } catch (e) { if (ici()) main.innerHTML = '<div class="page"><pre class="err">Serveur injoignable.</pre></div>'; return; }
+    const running = Object.values(tools).some((t) => t.state === 'running' || t.state === 'queued');
+    const order = ['java', 'kotlin', 'dotnet', 'go', 'rust', 'gcc', 'dart', 'bash', 'ml', 'node', 'docker', 'kubectl', 'torch'];
+    let off = {};
+    try { off = await (await fetch('/api/offline', { cache: 'no-store' })).json(); } catch (e) { /* ignore */ }
+    if (!ici()) return;
+    const why = { java: 'Java et Kotlin', kotlin: 'Kotlin (Android, backend)', dotnet: 'C# / .NET', go: 'Go (cloud, outils DevOps)', rust: 'Rust (systèmes, sécurité mémoire)', gcc: 'C et C++ (systèmes, embarqué)', dart: 'Dart / Flutter', bash: 'scripts Bash', node: 'Node.js (outillage JavaScript)', ml: 'exercices d\'IA avec NumPy, pandas, scikit-learn', docker: 'conteneurs réels (les exercices Docker sont simulés)', kubectl: 'piloter un vrai cluster (les exercices Kubernetes sont simulés)', torch: 'entraîner de vrais réseaux de neurones, sur processeur ou carte graphique' };
+    const manquants = order.filter((k) => tools[k] && !tools[k].ok && !tools[k].optionnel && !tools[k].manual);
+    main.innerHTML = `<div class="page"><h1>Outils et hors ligne</h1>
+      <section class="panel"><div class="row"><div><h2 class="flush">${off.ready ? 'Mode hors ligne prêt' : 'Mode hors ligne incomplet'}</h2>
+        <p class="muted flush">${off.ready ? `L'éditeur, les moteurs JavaScript, TypeScript, React, Angular et SQLite sont copiés sur votre disque (${Math.round((off.size || 0) / 1048576)} Mo). Cours, exercices et bibliothèque aussi : la plateforme n'a plus besoin d'Internet.` : `Il manque : ${esc((off.missing || []).join(', '))}. Une connexion est nécessaire une seule fois.`}</p></div><span class="sp"></span>${off.ready ? '<span class="tag ok">Prêt</span>' : off.state === 'running' ? '<span class="tag"><span class="spin"></span> copie…</span>' : '<button class="primary" id="off-go">Préparer le hors ligne</button>'}</div>
+        ${off.log && off.log.length ? `<pre class="log">${esc(off.log.join('\n'))}</pre>` : ''}</section>
+      <h2>Compilateurs et bibliothèques</h2>
+      <p>Votre code s'exécute sur votre ordinateur. Quand vous ouvrez une technologie dont l'outil manque, la plateforme l'installe toute seule avec <b>winget</b>, <b>pip</b> ou l'archive officielle. Windows peut demander une autorisation : acceptez-la.</p>
+      <div class="row" style="margin:10px 0"><label class="switch"><input type="checkbox" id="auto" ${P.jeu.auto !== false ? 'checked' : ''}> Installer automatiquement ce qui manque</label><span class="sp"></span>
+      ${manquants.length ? `<button class="primary" id="all-go">Tout installer (${manquants.length})</button>` : '<span class="tag ok">Tous les outils nécessaires sont installés</span>'}<button id="redetect">Détecter à nouveau</button></div>${running ? '<p class="muted"><span class="spin"></span> Installation en cours, la page se met à jour toute seule.</p>' : ''}
       <div class="tools">${order.filter((k) => tools[k]).map((k) => {
         const t = tools[k];
-        const state = t.ok ? `<span class="tag ok">✓ installé</span>` : t.state === 'running' ? '<span class="tag"><span class="spin"></span> installation…</span>' : t.state === 'error' ? '<span class="tag red">échec</span>' : '<span class="tag red">absent</span>';
-        const btn = t.ok ? (k === 'docker' ? (t.running ? '<span class="tag ok">moteur démarré</span>' : '<button data-docker>▶ Démarrer Docker</button>')
+        const state = t.ok ? `<span class="tag ok">✓ installé</span>` : t.state === 'running' ? '<span class="tag"><span class="spin"></span> installation…</span>' : t.state === 'queued' ? '<span class="tag">en file d\'attente</span>' : t.state === 'error' ? '<span class="tag red">échec</span>' : t.optionnel ? '<span class="tag">facultatif</span>' : '<span class="tag red">absent</span>';
+        const btn = t.ok ? (k === 'docker' ? (t.running ? '<span class="tag ok">moteur démarré</span>' : '<button data-docker>Démarrer Docker</button>')
             : t.upgrade && t.state !== 'running' ? `<span class="muted" style="font-size:13px">${esc(t.upgrade)}</span> <button class="primary" data-install="${k}">Mettre à jour vers le JDK 21 (${esc(t.size || '?')})</button>` : '')
-          : t.manual ? `<code>${esc(t.manual)}</code>` : t.state === 'running' ? '' : `<button class="primary" data-install="${k}">Installer (${esc(t.size || '?')})</button>`;
+          : t.manual ? `<code>${esc(t.manual)}</code>` : t.state === 'running' || t.state === 'queued' ? '' : `<button class="${t.optionnel ? '' : 'primary'}" data-install="${k}">Installer (${esc(t.size || '?')})</button>`;
         return `<div class="tool"><div class="tool-h"><b>${esc(t.label)}</b>${state}<span class="sp"></span>${btn}</div><div class="muted" style="font-size:13px">Pour : ${esc(why[k] || '')} · méthode : ${esc(t.how)}</div>
           ${t.log && t.log.length ? `<pre class="log">${esc(t.log.join('\n'))}</pre>` : ''}</div>`;
       }).join('')}</div>
@@ -1239,14 +1594,18 @@ Pour Java, Kotlin, C#, Go, Rust, C, C++, Dart, Bash, et pour enregistrer la prog
         const k = b.dataset.install;
         if (!confirm(`Installer « ${tools[k].label} » (${tools[k].size}) sur cet ordinateur ?\n\nLe téléchargement vient de la source officielle (winget, pip ou l'éditeur). En continuant, vous acceptez la licence de l'éditeur.`)) return;
         b.disabled = true;
-        await Runner.api('/api/install', { tool: k });
+        const r = await Runner.api('/api/install', { tool: k });
+        if (r.error) toast(esc(r.error), 6000);
         viewTools();
       };
     });
     const dk = main.querySelector('[data-docker]');
     if (dk) dk.onclick = async () => { const r = await Runner.api('/api/docker/start'); toast(esc(r.msg || r.error)); };
+    $('#auto').onchange = (e) => { P.jeu.auto = e.target.checked; save(); toast(e.target.checked ? 'Installation automatique activée' : 'Installation automatique désactivée'); };
+    if ($('#off-go')) $('#off-go').onclick = async () => { await Runner.api('/api/offline'); viewTools(); };
+    if ($('#all-go')) $('#all-go').onclick = async () => { const r = await Runner.api('/api/prepare', { tools: manquants }); if (r.error) toast(esc(r.error), 6000); viewTools(); };
     $('#redetect').onclick = async () => { await Runner.api('/api/redetect'); await Runner.init(); renderEngines(); viewTools(); toast('Outils détectés à nouveau'); };
-    if (running) {
+    if (running || off.state === 'running') {
       toolsPoll = setTimeout(async () => {
         if (!location.hash.startsWith('#/outils')) return;
         const before = Object.keys(Runner.server.tools).length;
@@ -1261,24 +1620,26 @@ Pour Java, Kotlin, C#, Go, Rust, C, C++, Dart, Bash, et pour enregistrer la prog
   //  Profil : niveau, badges, statistiques, réglages, données
   // ======================================================================
   function viewProfile() {
-    setNav(''); renderSidebar();
+    setNav('profil'); renderSidebar();
     Game.checkBadges(true);
     const xp = Game.total(), L = Game.level(xp), S = Game.stats();
     const got = new Set(P.jeu.badges);
-    const byTrack = RD.tracks.map((t) => { const c = counts(RD.exercisesOf(t.id)); return c.total ? `<div class="progress-line"><a href="#/t/${t.id}">${t.icon} ${esc(t.title)}</a><div class="bar"><i style="width:${c.pct}%"></i></div><span class="muted">${c.done}/${c.total}</span></div>` : ''; }).join('');
-    main.innerHTML = `<div class="page"><h1>👤 Mon profil</h1>
-      <div class="hero small"><div class="hero-l"><div class="hero-lvl"><span class="big-lvl">${L.n}</span><div><div class="hero-title">${esc(L.title)}</div><div class="muted2">${xp} XP · niveau ${L.n + 1} à ${L.hi} XP</div></div></div><div class="xpbar"><i style="width:${L.pct}%"></i></div></div>
-        <div class="hero-r"><div class="stat"><div class="stat-n">🔥 ${Game.streak()}</div><div class="muted2">série actuelle<br>(record : ${S.streak})</div></div><div class="stat"><div class="stat-n">${S.solved}</div><div class="muted2">exercices réussis</div></div><div class="stat"><div class="stat-n">${S.lessons}</div><div class="muted2">leçons lues</div></div></div></div>
-      <h2>🏅 Badges (${got.size}/${Game.BADGES.length})</h2>
+    const byTrack = RD.tracks.map((t) => { const c = counts(RD.exercisesOf(t.id)); return c.total ? `<div class="progress-line"><a href="#/t/${t.id}">${trackIc(t.id, 15)} ${esc(t.title)}</a><div class="bar"><i style="width:${c.pct}%"></i></div><span class="muted">${c.done}/${c.total}</span></div>` : ''; }).join('');
+    main.innerHTML = `<div class="page"><h1>Profil et données</h1>
+      <div class="facts"><div><b>Niveau ${L.n}</b><span class="muted">${esc(L.title)}</span><div class="bar"><i style="width:${L.pct}%"></i></div><span class="muted">${xp} XP, niveau ${L.n + 1} à ${L.hi}</span></div>
+        <div><b>${S.solved.toLocaleString('fr-FR')}</b><span class="muted">exercices réussis sur ${Object.keys(RD.ex).length.toLocaleString('fr-FR')}</span></div><div><b>${S.lessons}</b><span class="muted">leçons lues</span></div>
+        <div><b>${Game.streak()}</b><span class="muted">${Game.streak() > 1 ? 'jours' : 'jour'} de suite, record ${S.streak}</span></div></div>
+      <h2>Badges (${got.size}/${Game.BADGES.length})</h2>
       <div class="badges">${Game.BADGES.map((b) => `<div class="badge ${got.has(b[0]) ? 'on' : ''}"><span class="b-ic">${b[1]}</span><b>${esc(b[2])}</b><span class="muted">${esc(b[3])}</span></div>`).join('')}</div>
-      <h2>📅 Activité</h2>${heatmap(26)}
-      <h2>📈 Progression par parcours</h2>${byTrack}
-      <h2>⚙️ Réglages</h2>
+      <h2>Activité</h2>${heatmap(26)}
+      <h2>Progression par parcours</h2>${byTrack}
+      <h2>Réglages</h2>
       <div class="row"><label>Objectif quotidien : <select id="goal">${[20, 50, 100, 200].map((g) => `<option ${g === P.jeu.goal ? 'selected' : ''} value="${g}">${g} XP${g === 20 ? ' (détente)' : g === 50 ? ' (régulier)' : g === 100 ? ' (sérieux)' : ' (intensif)'}</option>`).join('')}</select></label>
-        <label>Thème : <select id="theme"><option value="clair">Clair</option><option value="sombre" ${P.jeu.theme === 'sombre' ? 'selected' : ''}>Sombre</option></select></label></div>
-      <h2>💾 Mes données</h2>
-      <p>${Store.mode === 'sqlite' ? `Votre progression est enregistrée dans la base <b>SQLite</b> <code>${esc(Store.info.db)}</code> (tables <code>exercices</code>, <code>activite</code>, <code>etat</code>). Interrogez-la dans le <a href="#/sql">bac à sable SQL</a> : base « Ma progression ».` : 'Votre progression est enregistrée dans ce navigateur. Lancez la plateforme avec Lancer.bat pour l\'enregistrer dans une base SQLite.'}</p>
+        <label>Thème : <select id="theme"><option value="clair">Clair</option><option value="sombre" ${P.jeu.theme === 'sombre' ? 'selected' : ''}>Sombre</option><option value="auto" ${P.jeu.theme === 'auto' ? 'selected' : ''}>Comme le système</option></select></label></div>
+      <h2>Mes données</h2>
+      <div id="db-box">${Store.mode === 'sqlite' ? '<p class="muted">Lecture de la base…</p>' : '<p>Votre progression est enregistrée dans ce navigateur. Lancez la plateforme avec Lancer.bat pour l\'enregistrer dans une base SQLite.</p>'}</div>
       <div class="row"><button id="exp">Exporter (JSON)</button><label class="btn">Importer<input id="imp" type="file" accept=".json" hidden></label><button id="rst">Tout réinitialiser</button></div></div>`;
+    if (Store.mode === 'sqlite') drawDb();
     $('#goal').onchange = (e) => { P.jeu.goal = Number(e.target.value); save(); renderPlayer(); };
     $('#theme').onchange = (e) => { P.jeu.theme = e.target.value; save(); applyTheme(); };
     $('#exp').onclick = () => {
@@ -1290,6 +1651,32 @@ Pour Java, Kotlin, C#, Go, Rust, C, C++, Dart, Bash, et pour enregistrer la prog
       try { const d = JSON.parse(await e.target.files[0].text()); if (!d.ex) throw new Error('format'); await Store.replace(d); toast('Progression importée'); renderPlayer(); route(); } catch (err) { toast('Fichier invalide'); }
     };
     $('#rst').onclick = async () => { if (confirm('Effacer toute la progression (exercices, codes, XP, badges) ? Cette action est définitive.')) { await Store.replace(blank()); renderPlayer(); route(); } };
+  }
+
+  /** Contenu de la base SQLite, statistiques de réussite et sauvegardes. */
+  async function drawDb() {
+    await Store.flush();
+    let d;
+    try { d = await (await fetch('/api/stats', { cache: 'no-store' })).json(); } catch (e) { return; }
+    const box = $('#db-box');
+    if (!box) return;
+    const taux = d.soumissions ? Math.round((100 * d.reussies) / d.soumissions) : 0;
+    const quand = (t) => new Date(t).toLocaleString('fr-FR', { dateStyle: 'medium', timeStyle: 'short' });
+    box.innerHTML = `<p>Tout est dans une base <b>SQLite ${esc(d.sqlite)}</b> : <code>${esc(d.db)}</code> (${Math.max(1, Math.round(d.size / 1024))} Ko). Interrogez-la dans l'<a href="#/sql">atelier SQL</a>, base « Ma progression ».</p>
+      <div class="facts">${Object.entries({ exercices: 'exercices commencés', historique: 'soumissions gardées', revisions: 'exercices en révision', notes: 'notes', favoris: 'favoris' }).map(([k, l]) => `<div><b>${(d.tables[k] || 0).toLocaleString('fr-FR')}</b><span class="muted">${l}</span></div>`).join('')}<div><b>${taux} %</b><span class="muted">de soumissions réussies</span></div></div>
+      ${d.modules.length ? `<div class="tbl"><table><tr><th>Module</th><th>Essais</th><th>Réussis</th><th>Taux</th></tr>${d.modules.slice(0, 8).map((m) => `<tr><td>${RD.byId[m.module] ? `<a href="#/m/${m.module}">${esc(RD.byId[m.module].title)}</a>` : esc(m.module)}</td><td>${m.essais}</td><td>${m.reussis}</td><td>${Math.round((100 * m.reussis) / m.essais)} %</td></tr>`).join('')}</table></div>` : ''}
+      <h3>Sauvegardes</h3><p class="muted">Une copie est faite automatiquement chaque jour, et avant toute remise à zéro. Les 14 dernières sont gardées dans le dossier <code>sauvegardes</code>.</p>
+      <div class="ex-list">${d.backups.map((b) => `<div class="ex-row"><span class="ttl">${quand(b.t)} <span class="muted">${esc(b.name)}</span></span><span class="muted">${Math.round(b.size / 1024)} Ko</span><button class="small" data-restore="${esc(b.name)}">Restaurer</button></div>`).join('') || '<p class="pad muted">Aucune sauvegarde pour l\'instant.</p>'}</div>
+      <div class="row" style="margin:10px 0"><button id="bk-go">Sauvegarder maintenant</button></div>`;
+    $('#bk-go').onclick = async () => { await Runner.api('/api/backup'); toast('Sauvegarde créée'); drawDb(); };
+    box.querySelectorAll('[data-restore]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm('Revenir à cette sauvegarde ?\n\nVotre progression actuelle sera d\'abord sauvegardée : vous pourrez y revenir.')) return;
+        const r = await Runner.api('/api/restore', { name: b.dataset.restore });
+        if (r.error) return toast(esc(r.error));
+        localStorage.removeItem(KEY); localStorage.removeItem(PEND); location.reload();
+      };
+    });
   }
 
   // ======================================================================
@@ -1305,15 +1692,25 @@ Pour Java, Kotlin, C#, Go, Rust, C, C++, Dart, Bash, et pour enregistrer la prog
     main.innerHTML = `<div class="page"><h1>Aide</h1><div class="cours">${md(`
 ## Fonctionnement
 - **Vous débutez ?** Commencez par la page [Commencer](#/commencer) et le parcours « Débuter de zéro ».
-- Chaque **module** a deux onglets : **📖 Cours** (des leçons progressives, avec encadrés « À retenir », « Piège fréquent », « Pour bien comprendre », « Bonne pratique », « À vous ») et **✍️ Exercices**.
+- Chaque **module** a deux onglets : **Cours** (des leçons progressives, avec encadrés « À retenir », « Piège fréquent », « Pour bien comprendre », « Bonne pratique », « À vous ») et **Exercices**.
 - Les modules de langage commencent par les **notions** (variables, conditions, boucles, fonctions, collections, erreurs, objets, mémoire…), expliquées une fois et illustrées dans chaque langage. La page [Comparer les langages](#/comparer) les met côte à côte.
 - **Types d'exercices** : code corrigé par des tests, programmes complets (entrée/sortie), SQL, QCM, **terminal simulé** (Docker, Git, Linux, Kubernetes…), **fichiers de configuration** (Dockerfile, docker-compose, CI…) et **laboratoires de sécurité** (injection SQL, XSS… sur une application simulée).
 - **Tester** lance les exemples visibles (gratuit). **Soumettre** lance tous les tests, y compris les tests cachés.
 - **Règle des ${UNLOCK} échecs** : la solution ne se débloque qu'après ${UNLOCK} soumissions ratées (une soumission identique ne compte pas). Les **indices** sont gratuits. Réussir après avoir vu la solution rapporte la moitié des XP.
 
+## Se déplacer vite
+- **Ctrl+K** (ou **/**) : chercher un langage, une leçon, une commande, un exercice ou un message d'erreur.
+- **Alt+N** et **Alt+P** : exercice suivant, exercice précédent.
+- **Ctrl+Entrée** : tester. **Ctrl+Maj+Entrée** : soumettre.
+- [Technologies](#/technos) : tout ce qui concerne un langage ou un outil, dans l'ordre. [Métiers](#/metiers) : la suite d'étapes qui mène à un rôle.
+
+## Retenir pour de bon
+- **Révision espacée** : un exercice réussi revient après 1, 3, 7, 16, 35 puis 90 jours. Raté en révision, il repart au début. Les exercices à revoir vous attendent dans [Révision](#/revision).
+- **Notes** : chaque exercice et chaque leçon a son bloc-notes. **Favoris** : l'étoile à côté du titre.
+
 ## Le jeu
 - Chaque exercice réussi rapporte des **XP** (de 5 à 35 selon le type et la difficulté), chaque leçon lue 3 XP. Les XP font monter de **niveau**.
-- **Série** 🔥 : nombre de jours d'affilée avec au moins une activité. **Objectif du jour** : réglable dans [mon profil](#/profil).
+- **Série** : nombre de jours d'affilée avec au moins une activité. **Objectif du jour** : réglable dans [mon profil](#/profil).
 - **Défi du jour** : 3 exercices tirés pour vous chaque jour, +30 XP bonus si vous les terminez.
 - **${Game.BADGES.length} badges** à débloquer.
 
@@ -1321,15 +1718,19 @@ Pour Java, Kotlin, C#, Go, Rust, C, C++, Dart, Bash, et pour enregistrer la prog
 | Langage | Où ça s'exécute | Installation |
 |---|---|---|
 | Python | serveur local (sinon Pyodide dans le navigateur) | Python 3 |
-| Java, Kotlin | serveur local | JDK 17/21 (+ compilateur Kotlin) : bouton « Installer » de la page [Outils](#/outils) |
-| C#, Go, Rust, C, C++, Dart, Bash | serveur local | bouton « Installer » de la page [Outils](#/outils) |
+| Java, Kotlin | serveur local | JDK 17/21 (+ compilateur Kotlin) : installé tout seul si besoin, voir [Outils](#/outils) |
+| C#, Go, Rust, C, C++, Dart, Bash | serveur local | installé tout seul si besoin, voir [Outils](#/outils) |
+| HTML et CSS | navigateur (aperçu en direct) | rien |
 | SQL | navigateur (SQLite compilé en WebAssembly) | rien |
 | JavaScript, TypeScript, React, Angular | navigateur (Web Worker) | rien |
 
 Lancez **Lancer.bat** (ou \`python server.py\`) : la plateforme s'ouvre sur http://127.0.0.1:8765. Le serveur n'écoute que sur votre machine.
 
+## Sans Internet
+Tout fonctionne hors ligne : cours, exercices, bibliothèque, éditeur et moteurs d'exécution sont sur votre disque. Une connexion ne sert qu'à installer un compilateur manquant. L'état exact est affiché dans [Outils et hors ligne](#/outils).
+
 ## Vos données
-La progression est enregistrée dans une base **SQLite** (\`progression.db\`, à côté de server.py) : tables \`exercices\`, \`activite\`, \`etat\`. Sans serveur, elle reste dans le navigateur. Exportez-la depuis [mon profil](#/profil).
+La progression est enregistrée dans une base **SQLite** (\`progression.db\`, à côté de server.py) : exercices et code écrit, historique des soumissions, révisions, notes, favoris, activité. Une sauvegarde est faite chaque jour. Export, restauration et statistiques : [Profil et données](#/profil). Vous pouvez aussi interroger la base vous-même dans l'[atelier SQL](#/sql).
 
 ## Contenu
 ${Object.entries(byLang).sort((a, b) => b[1] - a[1]).map(([k, v]) => `- ${k} : **${v}** exercices`).join('\n')}
@@ -1356,14 +1757,14 @@ La page [vérification des solutions](#/selftest) exécute toutes les solutions 
   //  Auto-vérification des solutions de référence
   // ======================================================================
   async function viewSelftest() {
-    setNav(''); renderSidebar();
-    const list = Object.values(RD.ex).filter((e) => isCode(e) || isSim(e));
+    setNav('aide'); renderSidebar();
+    const list = Object.values(RD.ex).filter((e) => isCode(e) || isSim(e) || e.run);
     const kinds = ['', ...Object.keys(Harness.LANGS), 'simulations'];
     main.innerHTML = `<div class="page"><h1>Vérification des solutions</h1><p class="muted">Exécute chaque solution de référence contre tous ses tests (${list.length} exercices). La progression n'est pas modifiée.</p>
-      <div class="row"><select id="stl">${kinds.map((k) => `<option value="${k}">${k || 'Tous'}</option>`).join('')}</select><button class="primary" id="st-go">Lancer</button><span id="st-prog"></span></div><div id="st-out" style="margin-top:12px"></div></div>`;
+      <div class="row"><select id="stl">${kinds.map((k) => `<option value="${k}">${k || 'Tous'}</option>`).join('')}${RD.modules.map((m) => `<option value="m:${m.id}">module : ${esc(m.id)}</option>`).join('')}</select><button class="primary" id="st-go">Lancer</button><span id="st-prog"></span></div><div id="st-out" style="margin-top:12px"></div></div>`;
     $('#st-go').onclick = async () => {
       const only = $('#stl').value;
-      const todo = list.filter((e) => !only || (only === 'simulations' ? isSim(e) : !isSim(e) && e.lang === only));
+      const todo = list.filter((e) => !only || (only === 'simulations' ? isSim(e) : only.startsWith('m:') ? e.module === only.slice(2) : !isSim(e) && (e.run || e.lang) === only));
       const out = $('#st-out');
       out.innerHTML = '';
       let ok = 0, ko = 0, skip = 0, i = 0;
@@ -1372,6 +1773,15 @@ La page [vérification des solutions](#/selftest) exécute toutes les solutions 
         while (i < todo.length) {
           const ex = todo[i++];
           let sol;
+          if (ex.run) {                              // « qu'affiche ce programme ? » : on l'exécute vraiment
+            if (!Runner.engine(ex.run)) { skip++; continue; }
+            const x = await Runner.run(ex.run, ex.code, { timeout: 15 });
+            const want = [].concat(ex.ans)[0];
+            if (Harness.normOut(x.stdout) === Harness.normOut(want)) ok++;
+            else { ko++; results.push(ex.id); out.insertAdjacentHTML('beforeend', `<div class="box"><div class="hd">${esc(ex.id)}</div><div class="bd"><pre class="err">attendu ${esc(JSON.stringify(want))}\nobtenu  ${esc(JSON.stringify(x.stdout))}\n${esc((x.stderr || '').slice(0, 600))}</pre></div></div>`); }
+            $('#st-prog').textContent = `${ok + ko + skip}/${todo.length} — ✔ ${ok}  ✘ ${ko}  (ignorés ${skip})`;
+            continue;
+          }
           if (isSim(ex)) sol = ex.kind === 'cmd' ? [].concat(ex.ans)[0] : ex.kind === 'file' ? ex.sol : JSON.stringify(ex.sol || {});
           else sol = Harness.solution(ex, ex.lang);
           if (!sol || (!isSim(ex) && !Runner.engine(ex.lang))) { skip++; continue; }
@@ -1471,6 +1881,8 @@ GROUP BY module
 ORDER BY reussis DESC;
 
 -- Autres idées :
+-- SELECT exercice, COUNT(*) AS essais, SUM(reussi) AS reussis FROM historique GROUP BY exercice ORDER BY essais DESC;
+-- SELECT boite, COUNT(*) FROM revisions GROUP BY boite;
 -- SELECT * FROM activite ORDER BY jour DESC;
 -- SELECT id, echecs FROM exercices WHERE statut = 1 ORDER BY echecs DESC LIMIT 10;
 -- SELECT sqlite_version();
@@ -1482,17 +1894,17 @@ ORDER BY reussis DESC;
     if (Store.mode === 'sqlite') dbs.push(['progression', 'Ma progression (progression.db)']);
     let dbName = st0.db && dbs.some(([k]) => k === st0.db) ? st0.db : 'boutique';
     const startCode = st0.code || "-- Bac à sable SQL : la base est recréée à chaque exécution (vous ne pouvez rien casser).\n-- Ctrl+Entrée pour exécuter. Plusieurs requêtes séparées par ; sont possibles.\n\nSELECT prenom, nom, ville\nFROM clients\nWHERE ville = 'Paris'\nORDER BY nom;\n";
-    main.innerHTML = `<div class="page wide"><h1>Bac à sable SQL <span class="tag" id="sq-ver">SQLite dans le navigateur</span></h1>
+    main.innerHTML = `<div class="page wide"><h1>Atelier SQL <span class="tag" id="sq-ver">SQLite dans le navigateur</span></h1>
       <p class="muted">Écrivez n'importe quelle requête (SELECT, INSERT, CREATE TABLE…). La base d'exemple est <b>remise à neuf à chaque exécution</b> : expérimentez sans crainte. Choisissez « Base vide » pour créer vos propres tables${Store.mode === 'sqlite' ? ', ou « Ma progression » pour interroger vos propres données' : ''}.</p>
       <div class="row"><label>Base : <select id="sq-db">${dbs.map(([k, t]) => `<option value="${k}" ${k === dbName ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
-        <span class="sp"></span><button class="primary" id="sq-run">▶ Exécuter (Ctrl+Entrée)</button></div>
+        <span class="sp"></span><button class="primary" id="sq-run">Exécuter</button></div>
       <div id="sq-schema"></div>
       <div class="sql-editor" id="ed"></div>
       <div id="sq-out" class="sql-results"><span class="muted">Les résultats s'affichent ici.</span></div></div>`;
     let bytes = null;
     const drawSchema = async () => {
       if (dbName === 'progression') {
-        $('#sq-schema').innerHTML = `<div class="box"><div class="hd">🗄️ Ma progression — tables <code>exercices</code>, <code>activite</code>, <code>etat</code>, vue <code>v_modules</code></div></div>`;
+        $('#sq-schema').innerHTML = `<div class="box"><div class="hd">🗄️ Ma progression — tables <code>exercices</code>, <code>historique</code>, <code>revisions</code>, <code>activite</code>, <code>notes</code>, <code>favoris</code>, vue <code>v_modules</code></div></div>`;
         const r = await fetch('/api/progress.db', { cache: 'no-store' });
         bytes = await r.arrayBuffer();
       } else $('#sq-schema').innerHTML = schemaBox(dbName);
@@ -1520,53 +1932,92 @@ ORDER BY reussis DESC;
   // ======================================================================
   //  Bibliothèque
   // ======================================================================
-  function itemHtml(it, sheet) {
-    let h = `<div class="bib-item" data-txt="${esc((it.t + ' ' + (it.quand || '') + ' ' + (it.code || '') + ' ' + (it.note || '')).toLowerCase())}">
-      <div class="bib-t">${inline(it.t)}</div>`;
-    if (it.quand) h += `<div class="bib-quand">${inline(it.quand)}</div>`;
-    if (it.code) h += codeBlock(it.code, it.lang || sheet.lang || 'text');
-    if (it.note) h += `<div class="bib-note">${md(it.note)}</div>`;
+  /** « Vos valeurs » : {{conteneur}} dans une commande est remplacé par ce que l'utilisateur a saisi, partout. */
+  const Vals = {
+    KEY: 'revisiondev.valeurs',
+    get() { try { return JSON.parse(localStorage.getItem(this.KEY)) || {}; } catch (e) { return {}; } },
+    set(k, v) { const o = this.get(); if (v) o[k] = v; else delete o[k]; localStorage.setItem(this.KEY, JSON.stringify(o)); },
+    /** Valeurs utilisées par une fiche : { cle: valeur par défaut }. */
+    of(sheet) { return Object.assign({}, ...(sheet.valeurs || []).map(([k, , d]) => ({ [k]: d })), this.get()); },
+    fill(txt, vals) { return String(txt).replace(/\{\{([\w-]+)\}\}/g, (m, k) => (vals[k] !== undefined ? vals[k] : m)); },
+  };
+  const sansAccent = (t) => String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const itemTxt = (it) => sansAccent([it.t, it.quand, it.code, it.ps, it.note, it.err, it.mots].join(' '));
+
+  function itemHtml(it, sheet, vals, anchor) {
+    const v = vals || Vals.of(sheet), f = (t) => Vals.fill(t, v);
+    let h = `<div class="bib-item ${it.err ? 'is-err' : ''}" ${anchor ? `id="${anchor}"` : ''} data-txt="${esc(itemTxt(it))}"><div class="bib-t">${inline(it.t)}${it.danger ? '<span class="tag red">irréversible</span>' : ''}</div>`;
+    if (it.err) h += `<pre class="bib-err">${esc(it.err)}</pre>`;
+    if (it.quand) h += `<div class="bib-quand">${inline(f(it.quand))}</div>`;
+    if (it.code) h += codeBlock(f(it.code), it.lang || sheet.lang || 'text');
+    if (it.ps) h += `<div class="bib-ps">Sous PowerShell</div>${codeBlock(f(it.ps), 'bash')}`;
+    if (it.danger) h += `<div class="callout piege"><p>${inline(f(it.danger))}</p></div>`;
+    if (it.note) h += `<div class="bib-note">${md(f(it.note))}</div>`;
     return h + '</div>';
   }
-  function viewBiblio(id) {
+  const nbItems = (s) => s.groupes.reduce((a, g) => a + g.items.length, 0);
+
+  function viewBiblio(id, anchor) {
     setNav('biblio'); renderSidebar();
     const sheets = RD.biblio;
     if (!id) {
-      main.innerHTML = `<div class="page wide"><h1>📚 Bibliothèque de référence</h1>
-        <p>Des fiches à consulter à tout moment, comme un dictionnaire : chaque entrée dit <b>quand l'utiliser</b>, donne la commande et un exemple. Les exemples SQL s'exécutent directement ici.</p>
-        <input id="bq" class="big-search" type="search" placeholder="Chercher dans toute la bibliothèque (ex. : jointure, supprimer un conteneur, annuler un commit…)">
+      const total = sheets.reduce((a, s) => a + nbItems(s), 0);
+      main.innerHTML = `<div class="page wide"><h1>Bibliothèque</h1>
+        <p class="lead">${total.toLocaleString('fr-FR')} entrées rangées par situation. Décrivez ce que vous voulez faire, ou collez le message d'erreur affiché par votre terminal.</p>
+        <input id="bq" class="big-search" type="search" aria-label="Chercher dans la bibliothèque" placeholder="annuler un commit, sauvegarder une base dans un conteneur, port is already allocated…">
         <div id="bres"></div>
-        <div class="cards bib-cards" id="bcards">${sheets.map((s) => `<a class="card" href="#/biblio/${s.id}"><h3>${s.icone || '📄'} ${esc(s.titre)}</h3><div class="muted">${esc(s.resume || '')}</div><div class="muted" style="margin-top:6px;font-size:12px">${s.groupes.reduce((a, g) => a + g.items.length, 0)} entrées</div></a>`).join('')}</div></div>`;
+        <div class="bib-cards" id="bcards">${sheets.map((s) => `<a class="bib-card" href="#/biblio/${s.id}"><b>${esc(s.titre)}</b><span class="muted">${esc(s.resume || '')}</span><span class="cnt">${nbItems(s)} entrées</span></a>`).join('')}</div></div>`;
       const q = $('#bq');
       q.oninput = () => {
-        const v = q.value.trim().toLowerCase();
+        const v = sansAccent(q.value).trim().replace(/\s+/g, ' ');
         if (v.length < 2) { $('#bres').innerHTML = ''; $('#bcards').style.display = ''; return; }
         $('#bcards').style.display = 'none';
-        const words = v.split(/\s+/);
-        let out = '', n = 0;
+        const words = v.split(' ').filter((w) => w.length > 1 && !/^(un|une|le|la|les|des|du|de|dans|sur|et|en|the|to|is|of)$/.test(w));
+        const found = [];
         for (const s of sheets) for (const g of s.groupes) for (const it of g.items) {
-          const txt = (it.t + ' ' + (it.quand || '') + ' ' + (it.code || '') + ' ' + (it.note || '') + ' ' + g.titre + ' ' + s.titre).toLowerCase();
-          if (words.every((w) => txt.includes(w)) && n < 40) { n++; out += `<div class="muted" style="font-size:12px;margin-top:14px">${esc(s.titre)} › ${esc(g.titre)}</div>${itemHtml(it, s)}`; }
+          const txt = itemTxt(it) + ' ' + sansAccent(g.titre + ' ' + s.titre), t = sansAccent(it.t), e = sansAccent(it.err);
+          const hit = words.filter((w) => txt.includes(w)).length;
+          // Un message d'erreur collé contient des noms propres à l'utilisateur : la moitié des mots suffit.
+          if (!hit || hit < (e ? Math.ceil(words.length / 2) : words.length)) continue;
+          let n = hit * 4 + words.filter((w) => t.includes(w)).length * 6 + words.filter((w) => e && e.includes(w)).length * 8;
+          if (txt.includes(v)) n += 25;
+          if (e && (e.includes(v) || v.includes(e))) n += 60;
+          found.push({ n, it, s, g });
         }
-        $('#bres').innerHTML = out || '<p class="muted">Aucune entrée. Essayez un autre mot.</p>';
+        found.sort((a, b) => b.n - a.n);
+        $('#bres').innerHTML = found.slice(0, 40).map(({ it, s, g }) => `<div class="bib-from"><a href="#/biblio/${s.id}">${esc(s.titre)}</a>, ${esc(g.titre)}</div>${itemHtml(it, s)}`).join('') || '<p class="muted">Aucune entrée. Essayez un seul mot, par exemple le nom de la commande.</p>';
       };
       q.focus();
       return;
     }
     const s = sheets.find((x) => x.id === id);
     if (!s) return viewNotFound();
-    const toc = s.groupes.map((g) => `<a href="javascript:void(0)" data-anchor="g-${slug(g.titre)}">${esc(g.titre)}</a>`).join('');
+    const vals = Vals.of(s);
+    const groups = () => s.groupes.map((g, i) => `<section class="bib-group" id="g-${i}"><h2>${esc(g.titre)}</h2>${g.intro ? `<div class="bib-intro">${md(g.intro)}</div>` : ''}${g.items.map((it, j) => itemHtml(it, s, vals, `b-${i}-${j}`)).join('')}</section>`).join('');
     main.innerHTML = `<div class="page wide"><div class="crumbs"><a href="#/biblio">Bibliothèque</a><span>›</span><span>${esc(s.titre)}</span></div>
-      <h1>${s.icone || ''} ${esc(s.titre)}</h1>${s.intro ? `<div class="cours">${md(s.intro)}</div>` : ''}
-      <input id="bq" class="big-search" type="search" placeholder="Filtrer cette fiche…">
-      <div class="mini-toc"><b>Sections :</b> ${toc}</div>
-      ${s.groupes.map((g) => `<section class="bib-group" id="g-${slug(g.titre)}"><h2>${esc(g.titre)}</h2>${g.intro ? `<div class="cours">${md(g.intro)}</div>` : ''}${g.items.map((it) => itemHtml(it, s)).join('')}</section>`).join('')}</div>`;
-    main.querySelectorAll('[data-anchor]').forEach((a) => { a.onclick = () => { const t = document.getElementById(a.dataset.anchor); if (t) t.scrollIntoView({ behavior: 'smooth' }); }; });
-    $('#bq').oninput = (e) => {
-      const v = e.target.value.trim().toLowerCase();
+      <h1>${esc(s.titre)}</h1>
+      <div class="bib-wrap"><nav class="bib-toc" aria-label="Sections"><input id="bq" type="search" aria-label="Filtrer cette fiche" placeholder="Filtrer cette fiche">
+        ${s.groupes.map((g, i) => `<a href="javascript:void(0)" data-anchor="g-${i}">${esc(g.titre)}<span class="cnt">${g.items.length}</span></a>`).join('')}</nav>
+      <div class="bib-main">${s.intro ? `<details class="bib-about" ${anchor ? '' : 'open'}><summary>Les idées à avoir en tête</summary>${md(s.intro)}</details>` : ''}
+        ${s.valeurs ? `<div class="bib-vals"><b>Vos valeurs</b><span class="muted">Toutes les commandes de la page se mettent à jour : il ne reste qu'à copier.</span><div>${s.valeurs.map(([k, lab, d]) => `<label>${esc(lab)}<input type="text" data-val="${k}" value="${esc(vals[k])}" placeholder="${esc(d)}" spellcheck="false"></label>`).join('')}</div></div>` : ''}
+        <div id="bgroups">${groups()}</div></div></div></div>`;
+    const aller = (idEl) => { const t = document.getElementById(idEl); if (t) { t.scrollIntoView({ block: 'start' }); t.classList.add('vise'); setTimeout(() => t.classList.remove('vise'), 1600); } };
+    main.querySelectorAll('[data-anchor]').forEach((a) => { a.onclick = () => aller(a.dataset.anchor); });
+    const filtrer = () => {
+      const v = sansAccent($('#bq').value).trim();
       main.querySelectorAll('.bib-item').forEach((d) => { d.style.display = !v || v.split(/\s+/).every((w) => d.dataset.txt.includes(w)) ? '' : 'none'; });
       main.querySelectorAll('.bib-group').forEach((g) => { g.style.display = [...g.querySelectorAll('.bib-item')].some((d) => d.style.display !== 'none') ? '' : 'none'; });
     };
+    $('#bq').oninput = filtrer;
+    main.querySelectorAll('[data-val]').forEach((inp) => {
+      inp.oninput = () => {
+        const def = s.valeurs.find((x) => x[0] === inp.dataset.val)[2], v = inp.value.trim();
+        Vals.set(inp.dataset.val, v && v !== def ? v : '');
+        vals[inp.dataset.val] = v || def;
+        $('#bgroups').innerHTML = groups(); filtrer();
+      };
+    });
+    if (anchor) aller('b-' + anchor);
   }
 
   // ======================================================================
@@ -1581,24 +2032,24 @@ ORDER BY reussis DESC;
 Bienvenue ! Cette plateforme vous apprend à **programmer** et à comprendre le monde du développement logiciel, **même si vous n'avez jamais écrit une ligne de code**. L'objectif : qu'à la fin d'un parcours, vous soyez un·e développeur·se **opérationnel·le**, avec une logique solide et les bonnes pratiques.
 
 ### Comment ça marche ?
-1. **Lisez une leçon** (onglet 📖 Cours d'un module) : on part toujours d'un exemple concret, puis on explique.
-2. **Faites les exercices** (onglet ✍️ Exercices) : vous écrivez du code dans l'éditeur, puis vous cliquez sur **▶ Tester**. La plateforme vérifie automatiquement si votre programme fait ce qui est demandé.
+1. **Lisez une leçon** (onglet Cours d'un module) : on part toujours d'un exemple concret, puis on explique.
+2. **Faites les exercices** (onglet Exercices) : vous écrivez du code dans l'éditeur, puis vous cliquez sur **Tester**. La plateforme vérifie automatiquement si votre programme fait ce qui est demandé.
 3. **Vous bloquez ?** Cliquez sur **Indice**. Après 10 essais ratés, la **solution** se débloque : lisez-la, comprenez-la, puis réécrivez-la vous-même.
 4. **Un mot inconnu ?** Consultez le [glossaire](#/biblio/glossaire) dans la Bibliothèque.
-5. **Gagnez des XP**, montez de niveau, tenez votre série de jours 🔥 et relevez le défi du jour.
+5. **Gagnez des XP**, montez de niveau, tenez votre série de jours et relevez le défi du jour.
 
 >? Se tromper fait partie de l'apprentissage. Les messages d'erreur ne sont pas des reproches : ce sont des indices. Chaque développeur en voit des dizaines par jour.
 `)}</div>
       <h2>Choisissez votre chemin</h2>
       <div class="paths">
-        <div class="path"><h3>🌱 Je n'ai jamais programmé</h3><div class="steps">
+        <div class="path"><h3>Je n'ai jamais programmé</h3><div class="steps">
           ${step(1, 'Débuter de zéro', 'Ce qu\'est un programme, les variables, les conditions, les boucles et les fonctions, expliqués simplement, avec de tout petits exercices.', first('debuter'), 'Commencer la leçon 1')}
           ${step(2, 'Les notions avec Python', 'Le langage le plus lisible : toutes les notions (conditions, boucles, fonctions, listes, dictionnaires, erreurs, objets…), puis des centaines de problèmes classés du plus facile au plus difficile.', first('py-logic'), 'Ouvrir Python')}
           ${step(3, 'Les données avec SQL', 'Interroger une vraie base de données directement dans votre navigateur.', first('sql'), 'Ouvrir SQL')}
           ${step(4, 'Comment marche le Web', 'Navigateur, serveur, HTTP, HTML/CSS : comprendre ce qui se passe quand on ouvre un site.', first('web-concepts'), 'Ouvrir')}
         </div></div>
-        <div class="path"><h3>🚀 Je connais les bases</h3><div class="steps">
-          ${step(1, 'Choisir une spécialité', 'Backend (Python, Java, C#, Go), Frontend (JS, TS, React, Angular), Mobile (Flutter, Kotlin), Systèmes (C, C++, Rust), Cybersécurité ou IA.', '#/', 'Voir les parcours')}
+        <div class="path"><h3>Je connais les bases</h3><div class="steps">
+          ${step(1, 'Choisir une spécialité', 'Backend (Python, Java, C#, Go), Frontend (JS, TS, React, Angular), Mobile (Flutter, Kotlin), Systèmes (C, C++, Rust), Cybersécurité ou IA.', '#/metiers', 'Voir les métiers')}
           ${step(2, 'Consolider les fondamentaux', 'Structures de données et complexité : ce que demandent les entretiens techniques.', first('ds'), 'Structures de données')}
           ${step(3, 'Relier les technologies', 'Comment un front, une API, une base, un conteneur et un pipeline s\'assemblent en une vraie application.', '#/t/liens', 'Ouvrir le parcours')}
           ${step(4, 'Passer en production', 'Docker, Linux, Git, CI/CD, Kubernetes : un terminal simulé pour pratiquer sans rien installer.', '#/t/devops', 'DevOps')}
@@ -1607,50 +2058,102 @@ Bienvenue ! Cette plateforme vous apprend à **programmer** et à comprendre le 
   }
 
   // ======================================================================
-  //  Recherche
+  //  Recherche globale (Ctrl+K) : pages, technologies, leçons, commandes, exercices
   // ======================================================================
-  function bindSearch() {
-    const inp = $('#search'), box = $('#search-results');
-    const all = Object.values(RD.ex);
-    inp.oninput = () => {
-      const q = inp.value.trim().toLowerCase();
-      if (q.length < 2) { box.style.display = 'none'; return; }
-      const words = q.split(/\s+/);
-      const ok = (s) => words.every((w) => s.toLowerCase().includes(w));
-      let html = '';
-      html += RD.notions.filter((n) => ok(n.titre + ' ' + (n.resume || ''))).slice(0, 4).map((n) => `<a href="#/comparer/${n.id}">🔀 ${esc(n.titre)} <span class="muted" style="font-size:12px">— notion, tous langages</span></a>`).join('');
-      const les = [];
-      RD.modules.forEach((m) => { if (m.notions) return; RD.lessonsOf(m.id).forEach((l, k) => { if (ok(l.t + ' ' + m.title) || (q.length > 3 && ok(l.md))) les.push({ m, l, k }); }); });
-      html += les.slice(0, 8).map(({ m, l, k }) => `<a href="#/m/${m.id}/cours/${k}">📖 ${esc(l.t)} <span class="muted" style="font-size:12px">— ${esc(m.title)}</span></a>`).join('');
-      const bib = [];
-      RD.biblio.forEach((s) => s.groupes.forEach((g) => g.items.forEach((it) => { if (ok(it.t + ' ' + (it.quand || '') + ' ' + s.titre)) bib.push({ s, it }); })));
-      html += bib.slice(0, 8).map(({ s, it }) => `<a href="#/biblio/${s.id}">📚 ${inline(it.t)} <span class="muted" style="font-size:12px">— ${esc(s.titre)}</span></a>`).join('');
-      const hits = all.filter((e) => ok(e.title + ' ' + RD.byId[e.module].title)).slice(0, 20);
-      html += hits.map((e) => `<a href="#/e/${encodeURIComponent(e.id)}">${solved(e.id) ? '✓ ' : '✍️ '}${esc(e.title)} <span class="muted" style="font-size:12px">— ${esc(RD.byId[e.module].title)}</span></a>`).join('');
-      box.innerHTML = html || '<div class="pad muted">Aucun résultat</div>';
-      box.style.display = 'block';
-    };
-    box.onclick = () => { box.style.display = 'none'; inp.value = ''; };
-    document.addEventListener('click', (e) => { if (!e.target.closest('.search')) box.style.display = 'none'; });
-  }
+  const plain = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const Palette = {
+    index: null, sel: 0, el: null,
+    build() {
+      const out = [];
+      const add = (g, w, t, sub, href, txt, code) => out.push({ g, w, t, sub, href, c: plain(code), k: plain(t), all: plain(t + ' ' + (sub || '') + ' ' + (txt || '')) });
+      MENU.forEach(([, items]) => items.forEach(([, href, , lab]) => add('Pages', 9, lab, '', href)));
+      [['Outils et hors ligne', '#/outils', 'installer moteur compilateur internet'], ['Profil et données', '#/profil', 'sauvegarde export sqlite thème objectif badges'], ['Aide', '#/aide', 'raccourcis règles'], ['Par où commencer ?', '#/commencer', 'débutant']].forEach(([t, h, x]) => add('Pages', 9, t, '', h, x));
+      RD.techs.forEach((t) => add('Technologies', 10, t.nom, t.quoi, '#/tech/' + t.id, t.pour));
+      RD.metiers.forEach((j) => add('Métiers', 7, j.nom, j.resume, '#/metier/' + j.id));
+      RD.tracks.forEach((t) => add('Parcours', 8, t.title, t.desc, '#/t/' + t.id));
+      RD.modules.forEach((m) => add('Modules', 7, m.title, trackOf(m.track).title, '#/m/' + m.id));
+      RD.notions.forEach((n) => add('Notions', 6, n.titre, 'dans tous les langages', '#/comparer/' + n.id, n.resume));
+      RD.modules.forEach((m) => RD.lessonsOf(m.id).forEach((l, k) => { if (!l.notion) add('Leçons', 5, l.t, m.title, `#/m/${m.id}/cours/${k}`, l.md.slice(0, 3000)); }));
+      RD.biblio.forEach((s) => s.groupes.forEach((g, i) => g.items.forEach((it, j) => add('Bibliothèque', 5, it.t.replace(/[`*]/g, ''), s.titre, `#/biblio/${s.id}/${i}-${j}`, (it.quand || '') + ' ' + (it.code || '') + ' ' + (it.err || ''), Vals.fill(it.code || '', Vals.of(s)) + '\n' + (it.err || '')))));
+      Object.values(RD.ex).forEach((e) => { if (!e.shared || RD.byId[e.module].id === 'py-logic') add('Exercices', 3, e.title, RD.byId[e.module].title, '#/e/' + encodeURIComponent(e.id)); });
+      this.index = out;
+    },
+    search(q) {
+      const phrase = plain(q).trim().replace(/\s+/g, ' '), words = phrase.split(' ').filter(Boolean);
+      if (!words.length) return [];
+      const res = [];
+      for (const o of this.index) {
+        if (!words.every((w) => o.all.includes(w))) continue;
+        let s = o.w;
+        words.forEach((w) => { if (o.k === w) s += 40; else if (o.k.startsWith(w)) s += 18; else if (new RegExp('(^|[^a-z0-9])' + w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).test(o.k)) s += 12; else if (o.k.includes(w)) s += 6; });
+        if (phrase.length > 2) {                      // une commande ou un message d'erreur collé tel quel passe devant
+          if (o.c.startsWith(phrase)) s += 45; else if (o.c.includes(phrase)) s += 26;
+          if (words.length > 1 && o.k.includes(phrase)) s += 20;
+        }
+        res.push({ o, s });
+      }
+      res.sort((a, b) => b.s - a.s);
+      const per = {}, out = [];
+      for (const r of res) { per[r.o.g] = (per[r.o.g] || 0) + 1; if (per[r.o.g] <= 7) out.push(r.o); if (out.length >= 40) break; }
+      const order = [...new Set(out.map((o) => o.g))];
+      return order.flatMap((g) => out.filter((o) => o.g === g));
+    },
+    open() {
+      if (this.el) return;
+      if (!this.index) this.build();
+      const d = document.createElement('div');
+      d.className = 'pal-bg';
+      d.innerHTML = `<div class="pal" role="dialog" aria-modal="true" aria-label="Recherche"><div class="pal-in">${ic('search', 18)}<input id="pal-q" type="text" placeholder="Un langage, une commande, une leçon, un message d'erreur…" autocomplete="off" spellcheck="false" aria-label="Rechercher"><kbd>Échap</kbd></div><div class="pal-res" id="pal-res"></div></div>`;
+      document.body.appendChild(d);
+      this.el = d;
+      const inp = d.querySelector('input'), box = d.querySelector('#pal-res');
+      let list = [];
+      const draw = () => {
+        const q = inp.value.trim();
+        list = q ? this.search(q) : this.index.filter((o) => o.g === 'Technologies').slice(0, 24);
+        this.sel = Math.min(this.sel, Math.max(0, list.length - 1));
+        let g = null;
+        box.innerHTML = list.map((o, i) => `${o.g !== g ? `<div class="pal-g">${(g = o.g)}</div>` : ''}<a href="${o.href}" data-i="${i}" class="${i === this.sel ? 'on' : ''}"><span>${esc(o.t)}</span><span class="muted">${esc((o.sub || '').slice(0, 80))}</span></a>`).join('') || '<p class="muted pad">Aucun résultat. Essayez un mot plus court.</p>';
+      };
+      const move = (n) => { this.sel = (this.sel + n + list.length) % (list.length || 1); draw(); const on = box.querySelector('.on'); if (on) on.scrollIntoView({ block: 'nearest' }); };
+      inp.oninput = () => { this.sel = 0; draw(); };
+      inp.onkeydown = (e) => {
+        if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
+        if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+        if (e.key === 'Enter' && list[this.sel]) { location.hash = list[this.sel].href; this.close(); }
+        if (e.key === 'Escape') this.close();
+      };
+      d.onclick = (e) => { if (e.target === d || e.target.closest('a')) setTimeout(() => this.close(), 0); };
+      this.sel = 0; draw(); inp.focus();
+    },
+    close() { if (this.el) { this.el.remove(); this.el = null; } },
+  };
 
   // ======================================================================
   //  Routeur
   // ======================================================================
   function route() {
-    const h = decodeURIComponent(location.hash.replace(/^#\/?/, ''));
+    let h = location.hash.replace(/^#\/?/, '');
+    try { h = decodeURIComponent(h); } catch (e) { /* adresse mal formée : on la garde telle quelle */ }
     const parts = h.split('/');
     main.scrollTop = 0;
+    Rev.id = null;
     if (!h) return viewDashboard();
     switch (parts[0]) {
+      case 'parcours': return viewTracks();
+      case 'technos': return viewTechs();
+      case 'tech': return viewTech(parts[1]);
+      case 'metiers': return viewJobs();
+      case 'metier': return viewJob(parts[1]);
+      case 'r': return viewExercise(parts.slice(1).join('/'), true);
       case 't': return viewTrack(parts[1]);
       case 'm': return viewModule(parts[1], parts[2], parts[3]);
-      case 'biblio': return viewBiblio(parts[1]);
+      case 'biblio': return viewBiblio(parts[1], parts[2]);
       case 'sql': return viewSqlSandbox();
       case 'commencer': return viewStart();
       case 'e': return viewExercise(parts.slice(1).join('/'));
       case 'revision': return viewRevision();
-      case 'sandbox': return viewSandbox();
+      case 'sandbox': return viewSandbox(parts[1]);
       case 'comparer': return viewCompare(parts[1]);
       case 'outils': return viewTools();
       case 'profil': return viewProfile();
@@ -1662,13 +2165,13 @@ Bienvenue ! Cette plateforme vous apprend à **programmer** et à comprendre le 
 
   // Ordre pédagogique des modules dans chaque parcours (les modules non listés gardent leur ordre de chargement, à la fin).
   const ORDRE = [
-    'py-logic', 'py-lang', 'java-logic', 'java-lang', 'csharp-logic', 'csharp-lang', 'go-logic', 'go-lang', 'backend-concepts',
-    'js-logic', 'js-lang', 'ts-logic', 'ts', 'react', 'angular', 'web-concepts',
+    'debuter', 'debuter-lire', 'debuter-defis', 'py-logic', 'py-lang', 'java-logic', 'java-lang', 'csharp-logic', 'csharp-lang', 'go-logic', 'go-lang', 'backend-concepts', 'api-pratique', 'ds', 'ds-code', 'complexite', 'architecture', 'reseaux', 'reseau-pratique', 'deploiement', 'technos',
+    'html-css', 'web-concepts', 'js-logic', 'js-lang', 'ts-logic', 'ts', 'react', 'angular',
     'dart-logic', 'dart-lang', 'flutter', 'kotlin-logic', 'kotlin-lang',
     'archi', 'c-logic', 'c-lang', 'memoire-c', 'cpp-logic', 'cpp-lang', 'rust-logic', 'rust-lang', 'os', 'embarque',
     'linux', 'bash', 'git', 'docker-cli', 'dockerfile', 'compose', 'docker-sql', 'cicd', 'k8s', 'cloud',
-    'cyber-bases', 'cyber-web', 'cyber-crypto', 'cyber-defense', 'cyber-reseau', 'cyber-pentest',
-    'ia-maths', 'ia-ml', 'ia-dl', 'ia-llm', 'ia-outils',
+    'cyber-bases', 'cyber-web', 'cyber-crypto', 'cyber-defense', 'cyber-journaux', 'cyber-reseau', 'cyber-pentest',
+    'ia-maths', 'ia-ml', 'ia-dl', 'ia-entrainement', 'ia-llm', 'ia-outils',
     'carte', 'communication', 'bout-en-bout', 'piles', 'avenir',
   ];
   const rang = (m) => { const i = ORDRE.indexOf(m.id); return i < 0 ? 999 : i; };
@@ -1676,9 +2179,10 @@ Bienvenue ! Cette plateforme vous apprend à **programmer** et à comprendre le 
   RD.applyExplain();
 
   window.addEventListener('hashchange', route);
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
   applyTheme();
   Runner.init().then(() => Store.init()).then(() => {
-    applyTheme(); renderEngines(); bindSearch();
+    bindShell(); applyTheme(); renderEngines();
     Game.checkBadges(true); save();
     renderPlayer(); route();
   });

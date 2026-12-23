@@ -25,7 +25,7 @@
     engine(lang) {
       const L = Harness.LANGS[lang];
       if (!L) return null;
-      if (L.run === 'worker' || L.run === 'sql') return 'browser';
+      if (L.run === 'worker' || L.run === 'sql' || L.run === 'web') return 'browser';
       if (L.run === 'python') return this.has('python') ? 'server' : 'browser';
       return this.has(L.run) ? 'server' : null;
     },
@@ -156,7 +156,41 @@
       return { grades, stdout, stderr, ms, raw: {} };
     },
 
+    /* Page HTML : affichée dans une iframe isolée (sandbox), puis interrogée par de petites expressions JavaScript.
+       Disponibles dans les vérifications : q(sélecteur), qa(sélecteur), css(sélecteur, propriété), box(sélecteur), txt(sélecteur). */
+    page(code, exprs, width) {
+      return new Promise((resolve) => {
+        const key = 'w' + (++this._id);
+        const f = document.createElement('iframe');
+        f.setAttribute('sandbox', 'allow-scripts');
+        f.style.cssText = `position:fixed;left:-20000px;top:0;width:${width}px;height:700px;border:0`;
+        const boot = `<script>(function(){var T=${JSON.stringify(exprs).replace(/</g, '\\u003c')};document.currentScript.remove();
+var q=function(s){var e=document.querySelector(s);if(!e)throw new Error('élément introuvable : '+s);return e};var qa=function(s){return Array.prototype.slice.call(document.querySelectorAll(s))};
+var css=function(s,p){return getComputedStyle(typeof s==='string'?q(s):s).getPropertyValue(p).trim()};var box=function(s){var r=(typeof s==='string'?q(s):s).getBoundingClientRect();return{x:Math.round(r.x),y:Math.round(r.y),w:Math.round(r.width),h:Math.round(r.height)}};
+var txt=function(s){return q(s).textContent.replace(/\\s+/g,' ').trim()};
+addEventListener('load',async function(){var R=[];for(var i=0;i<T.length;i++){try{var v=await eval('('+T[i]+')');R.push({ok:true,v:v===undefined?null:v})}catch(e){R.push({ok:false,err:e.message})}}parent.postMessage({key:'${key}',R:JSON.parse(JSON.stringify(R))},'*')})})()</scr` + 'ipt>';
+        const m = /^\s*<!doctype[^>]*>/i.exec(code);
+        const done = (R) => { clearTimeout(t); removeEventListener('message', on); f.remove(); resolve(R); };
+        const on = (ev) => { if (ev.source === f.contentWindow && ev.data && ev.data.key === key) done(ev.data.R); };
+        const t = setTimeout(() => done(null), 6000);
+        addEventListener('message', on);
+        f.srcdoc = m ? m[0] + boot + code.slice(m[0].length) : '<!doctype html>' + boot + code;
+        document.body.appendChild(f);
+      });
+    },
+    async testWeb(ex, code, which) {
+      const tests = Harness.pick(ex, which);
+      const res = [];
+      for (const w of [...new Set(tests.map((t) => t.w || 900))]) {          // une largeur d'écran à la fois
+        const idx = tests.map((t, i) => ((t.w || 900) === w ? i : -1)).filter((i) => i >= 0);
+        const R = await this.page(code, idx.map((i) => tests[i].e), w);
+        idx.forEach((i, k) => { res[i] = R ? R[k] : { ok: false, err: 'la page n\'a pas répondu (script bloqué ?)' }; });
+      }
+      return { grades: Harness.grade(ex, which, res), stdout: '', stderr: '', raw: {} };
+    },
+
     async test(ex, lang, code, which) {
+      if (ex.kind === 'web') return this.testWeb(ex, code, which);
       if (ex.kind === 'sql') return this.testSql(ex, code, which);
       if (ex.kind === 'io') return this.testIo(ex, lang, code, which);
       if (ex.kind === 'cmd' || ex.kind === 'inject' || ex.kind === 'file') return window.Sim.test(ex, code, which);

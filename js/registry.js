@@ -34,18 +34,37 @@
       m.cours = bt(m.cours);
       m.intro = bt(m.intro);
       m.exercises = m.exercises || [];
-      m.exercises.forEach((e) => { e.desc = bt(e.desc); e.q = bt(e.q); e.explain = bt(e.explain); if (e.opts) e.opts = e.opts.map(bt); if (e.hint) e.hint = [].concat(e.hint).map(bt); });
-      m.exercises.forEach((e, i) => {
+      this.prepare(m, m.exercises, 0);
+      this.modules.push(m);
+      this.byId[m.id] = m;
+      return m;
+    },
+    /* Ajoute des exercices à un module déjà déclaré. Chacun doit avoir son propre id (slug). */
+    extend(moduleId, list) {
+      const m = this.byId[moduleId];
+      if (!m) throw new Error('extend : module inconnu « ' + moduleId + ' »');
+      list.forEach((e) => { if (!e.id) throw new Error('extend : exercice sans id dans ' + moduleId + ' : ' + e.title); });
+      this.prepare(m, list, m.exercises.length);
+      m.exercises.push(...list);
+    },
+    prepare(m, list, from) {
+      const code = ['starter', 'sol', 'code'];
+      list.forEach((e) => {
+        ['desc', 'q', 'explain', 'title'].forEach((k) => { e[k] = bt(e[k]); });
+        if (e.opts) e.opts = e.opts.map(bt);
+        if (e.hint) e.hint = [].concat(e.hint).map(bt);
+        if (e.kind === 'web' || e.bt) code.forEach((k) => { e[k] = bt(e[k]); });
+      });
+      list.forEach((e, k) => {
+        const i = from + k;
         e.id = m.id + ':' + (e.id || String(i + 1));
+        if (this.ex[e.id]) throw new Error('identifiant en double : ' + e.id);
         e.module = m.id;
         e.lang = e.lang || m.lang;
         if (!e.kind) e.kind = e.q ? 'qcm' : e.sig ? 'fn' : e.checks ? 'checks' : e.lang === 'sql' ? 'sql' : 'text';
         e.lvl = e.lvl || 1;
         this.ex[e.id] = e;
       });
-      this.modules.push(m);
-      this.byId[m.id] = m;
-      return m;
     },
 
     /* Explications des corrigés, rangées à part : clé = id d'exercice (« module:slug ») ou id de problème partagé (« c-age »). */
@@ -78,6 +97,11 @@
     /* Leçons d'un module : [{ t: 'titre', md: 'markdown' }, ...]. */
     lessons(moduleId, list) {
       (this.pendingLessons = this.pendingLessons || {})[moduleId] = list.map((l) => ({ t: l.t, md: bt(l.md) }));
+    },
+    /* Ajoute des leçons à la suite de celles d'un module. */
+    moreLessons(moduleId, list) {
+      const all = (this.pendingLessons = this.pendingLessons || {});
+      all[moduleId] = (all[moduleId] || []).concat(list.map((l) => ({ t: l.t, md: bt(l.md) })));
     },
     lessonsOf(moduleId) {
       const m = this.byId[moduleId];
@@ -123,7 +147,7 @@
     biblio: [],
     addBiblio(sheet) {
       sheet.intro = bt(sheet.intro);
-      sheet.groupes.forEach((g) => { g.intro = bt(g.intro); g.items.forEach((it) => { it.note = bt(it.note); it.quand = bt(it.quand); }); });
+      sheet.groupes.forEach((g) => { g.intro = bt(g.intro); g.items.forEach((it) => { it.note = bt(it.note); it.quand = bt(it.quand); it.danger = bt(it.danger); }); });
       this.biblio.push(sheet);
     },
 

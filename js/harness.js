@@ -26,6 +26,7 @@
     dart:       { label: 'Dart',        run: 'dart',   cm: 'dart',                   indent: 2, ext: 'dart' },
     bash:       { label: 'Bash',        run: 'bash',   cm: 'shell',                  indent: 2, ext: 'sh' },
     sql:        { label: 'SQL (SQLite)', run: 'sql',   cm: 'text/x-sql',             indent: 2, ext: 'sql' },
+    html:       { label: 'HTML & CSS',  run: 'web',    cm: 'htmlmixed',              indent: 2, ext: 'html' },
   };
 
   const snake = (s) => s.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
@@ -262,6 +263,7 @@
   // ---------- code de départ ----------
   function starter(ex, lang) {
     if (ex.kind === 'sql') return ex.starter || '-- Écrivez votre requête SQL ici (Ctrl+Entrée pour tester)\n';
+    if (ex.kind === 'web') return ex.starter || '';
     if (ex.kind === 'checks' || ex.kind === 'io') return (ex.starter && typeof ex.starter === 'object' ? ex.starter[langKey(lang)] : ex.starter) || IO_START[lang] || '';
     const sig = parseSig(ex.sig);
     const todo = 'À vous de jouer !';
@@ -293,7 +295,7 @@
 
   // Une solution "corps seulement" est enveloppée dans la signature.
   function solution(ex, lang) {
-    if (ex.kind === 'sql') return ex.sol ? ex.sol.replace(/^\n/, '') : null;
+    if (ex.kind === 'sql' || ex.kind === 'web') return ex.sol ? ex.sol.replace(/^\n/, '') : null;
     const key = langKey(lang);
     if (ex.kind === 'checks' || ex.kind === 'io') {
       const raw = typeof ex.sol === 'string' ? ex.sol : ex.sol && ex.sol[key];

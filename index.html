@@ -3,32 +3,26 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2312333f'/%3E%3Cpath d='M12 10l-6 6 6 6M20 10l6 6-6 6' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
 <title>RévisionDev — Apprendre et réviser la programmation</title>
 <link rel="stylesheet" href="vendor/codemirror/lib/codemirror.css">
 <link rel="stylesheet" href="vendor/codemirror/theme/material-darker.css">
 <link rel="stylesheet" href="css/style.css">
 </head>
 <body>
-<header class="top">
-  <a class="brand" href="#/"><span class="logo">&lt;/&gt;</span> RévisionDev</a>
-  <nav>
-    <a href="#/" data-nav="dash">Accueil</a>
-    <a href="#/commencer" data-nav="start">Commencer</a>
-    <a href="#/comparer" data-nav="comparer">Comparer</a>
-    <a href="#/biblio" data-nav="biblio">Bibliothèque</a>
-    <a href="#/revision" data-nav="revision">Révision</a>
-    <a href="#/sandbox" data-nav="sandbox">Bac à sable</a>
-    <a href="#/sql" data-nav="sql">SQL</a>
-    <a href="#/outils" data-nav="outils">Outils</a>
-    <a href="#/aide" data-nav="aide">Aide</a>
-  </nav>
-  <div class="search"><input id="search" type="search" placeholder="Rechercher (exercice, leçon, commande)…" autocomplete="off"><div id="search-results"></div></div>
-  <div id="engines" class="engines" title="Moteurs d'exécution disponibles"></div>
-  <div id="player" class="player"></div>
-</header>
-<div class="layout">
-  <aside id="sidebar"></aside>
-  <main id="main"><p class="muted pad">Chargement…</p></main>
+<a class="skip" href="#main">Aller au contenu</a>
+<div id="scrim"></div>
+<aside id="sidebar" aria-label="Navigation"></aside>
+<div class="shell">
+  <header class="top">
+    <button id="btn-menu" class="ib" aria-label="Afficher ou masquer le menu"></button>
+    <button id="btn-search" class="searchbar" aria-label="Rechercher"><span class="ph">Rechercher un langage, une commande, une leçon…</span><kbd>Ctrl K</kbd></button>
+    <span class="sp"></span>
+    <div id="engines"></div>
+    <button id="btn-theme" class="ib"></button>
+    <div id="player" class="player"></div>
+  </header>
+  <main id="main" tabindex="-1"><p class="muted pad">Chargement…</p></main>
 </div>
 
 <script src="vendor/codemirror/lib/codemirror.js"></script>
@@ -57,6 +51,8 @@
 <script src="js/runner.js"></script>
 <script src="js/sim.js"></script>
 <script src="js/registry.js"></script>
+<script src="js/dsl.js"></script>
+<script src="js/techs.js"></script>
 <script src="js/sqldb.js"></script>
 <!-- Notions communes à tous les langages (cours déclinés dans chaque langage) -->
 <script src="notions/bases.js"></script>
