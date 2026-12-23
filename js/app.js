@@ -689,6 +689,16 @@
       if (P.jeu.auto !== false && !this.asked.has(list.join())) { this.asked.add(list.join()); this.start(list); }
       return `<div class="setup" id="setup" data-keys="${list.join(',')}"><span class="spin"></span> Vérification des outils nécessaires…</div>`;
     },
+    /** Exercice qui demande un outil en plus du langage (NumPy, pandas…) : le bandeau n'apparaît que s'il manque. */
+    async extra(keys) {
+      if (!keys || !Runner.server || $('#setup')) return;
+      let tools;
+      try { tools = await (await fetch('/api/tools', { cache: 'no-store' })).json(); } catch (e) { return; }
+      const list = keys.filter((k) => tools[k] && !tools[k].ok), host = $('.ex-left');
+      if (!list.length || !host || $('#setup')) return;
+      host.insertAdjacentHTML('afterbegin', this.banner(null, list));
+      this.poll();
+    },
     async start(keys) {
       const r = await Runner.api('/api/prepare', { tools: keys });
       if (r.error) toast(esc(r.error), 6000);
@@ -1103,7 +1113,7 @@
       },
     });
     show();
-    Setup.poll();
+    if (ex.outils) Setup.extra(ex.outils); else Setup.poll();
     $('#btn-reset').onclick = () => { if (confirm('Remplacer votre code par le code de départ ?')) { ed.set(startCode); } };
     $('#btn-run').onclick = () => go('examples');
     $('#btn-submit').onclick = () => go('all');
