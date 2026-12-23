@@ -1,0 +1,13 @@
+# Données personnelles : la progression reste sur la machine
+progression.db
+progression.db-*
+sauvegardes/
+*.db
+
+# Outils téléchargés par la plateforme (compilateur Kotlin…), réinstallés depuis la page « Outils »
+outils/
+
+# Fichiers temporaires
+__pycache__/
+*.pyc
+.claude/

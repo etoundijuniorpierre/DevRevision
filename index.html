@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="fr" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RévisionDev — Apprendre et réviser la programmation</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#/"><span class="logo">&lt;/&gt;</span> RévisionDev</a>
+  <nav>
+    <a href="#/" data-nav="dash">Accueil</a>
+    <a href="#/commencer" data-nav="start">Commencer</a>
+    <a href="#/comparer" data-nav="comparer">Comparer</a>
+    <a href="#/biblio" data-nav="biblio">Bibliothèque</a>
+    <a href="#/revision" data-nav="revision">Révision</a>
+    <a href="#/sandbox" data-nav="sandbox">Bac à sable</a>
+    <a href="#/sql" data-nav="sql">SQL</a>
+    <a href="#/outils" data-nav="outils">Outils</a>
+    <a href="#/aide" data-nav="aide">Aide</a>
+  </nav>
+  <div class="search"><input id="search" type="search" placeholder="Rechercher (exercice, leçon, commande)…" autocomplete="off"><div id="search-results"></div></div>
+  <div id="engines" class="engines" title="Moteurs d'exécution disponibles"></div>
+  <div id="player" class="player"></div>
+</header>
+<div class="layout">
+  <aside id="sidebar"></aside>
+  <main id="main"><p class="muted pad">Chargement…</p></main>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/mode/simple.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/clike/clike.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/javascript/javascript.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/xml/xml.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/jsx/jsx.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/dart/dart.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/go/go.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/rust/rust.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/shell/shell.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/yaml/yaml.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/dockerfile/dockerfile.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/sql/sql.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/closebrackets.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/comment/comment.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/selection/active-line.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/runmode/runmode.min.js"></script>
+
+<script src="js/harness.js"></script>
+<script src="js/runner.js"></script>
+<script src="js/sim.js"></script>
+<script src="js/registry.js"></script>
+<script src="js/sqldb.js"></script>
+<!-- Notions communes à tous les langages (cours déclinés dans chaque langage) -->
+<script src="notions/bases.js"></script>
+<script src="notions/donnees.js"></script>
+<script src="notions/avance.js"></script>
+<!-- Exercices -->
+<script src="data/debuter.js"></script>
+<script src="data/core.js"></script>
+<script src="data/core2.js"></script>
+<script src="data/core_langs.js"></script>
+<script src="data/python.js"></script>
+<script src="data/java.js"></script>
+<script src="data/langages.js"></script>
+<script src="data/backend_theory.js"></script>
+<script src="data/javascript.js"></script>
+<script src="data/typescript.js"></script>
+<script src="data/react.js"></script>
+<script src="data/angular.js"></script>
+<script src="data/web_theory.js"></script>
+<script src="data/dart.js"></script>
+<script src="data/flutter.js"></script>
+<script src="data/systemes.js"></script>
+<script src="data/fondamentaux.js"></script>
+<script src="data/infra.js"></script>
+<script src="data/devops.js"></script>
+<script src="data/cyber.js"></script>
+<script src="data/ia.js"></script>
+<script src="data/liens.js"></script>
+<script src="data/sql.js"></script>
+<script src="data/explications_core.js"></script>
+<!-- Cours (leçons) -->
+<script src="cours/debuter.js"></script>
+<script src="cours/sql.js"></script>
+<script src="cours/python.js"></script>
+<script src="cours/java.js"></script>
+<script src="cours/backend.js"></script>
+<script src="cours/javascript.js"></script>
+<script src="cours/typescript.js"></script>
+<script src="cours/react.js"></script>
+<script src="cours/angular.js"></script>
+<script src="cours/web.js"></script>
+<script src="cours/dart.js"></script>
+<script src="cours/flutter.js"></script>
+<script src="cours/langages.js"></script>
+<script src="cours/systemes.js"></script>
+<script src="cours/fondamentaux.js"></script>
+<script src="cours/infra.js"></script>
+<script src="cours/devops.js"></script>
+<script src="cours/cyber.js"></script>
+<script src="cours/ia.js"></script>
+<script src="cours/liens.js"></script>
+<!-- Bibliothèque de référence -->
+<script src="biblio/glossaire.js"></script>
+<script src="biblio/sql.js"></script>
+<script src="biblio/docker.js"></script>
+<script src="biblio/git.js"></script>
+<script src="biblio/linux.js"></script>
+<script src="biblio/web.js"></script>
+<script src="biblio/langages.js"></script>
+<script src="biblio/securite.js"></script>
+<script src="biblio/ia.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
